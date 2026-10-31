@@ -1,0 +1,235 @@
+// Adapted from monocode/mobile/src/features/sessions/LiveSessions.tsx and
+// monocode/mobile/src/features/sessions/FinishedSessions.tsx (MIT, Copyright (c) 2026 Nick).
+import Foundation
+
+/// How the conversation list is grouped, sorted and filtered.
+public struct ListOptions: Equatable, Sendable {
+    public enum Grouping: String, CaseIterable, Sendable {
+        /// Monocode's split: what is working or waiting for the user, then everything finished.
+        case live, project, status, none
+    }
+
+    public enum Sort: String, CaseIterable, Sendable {
+        case activity, created, name, status
+    }
+
+    public enum Filter: String, CaseIterable, Sendable {
+        case all, running, needsInput, unread, archived
+    }
+
+    public var grouping: Grouping
+    public var sort: Sort
+    public var filter: Filter
+    public var query: String
+    /// Only one provider's conversations (Monocode's per-agent filter), by Paseo provider id.
+    public var provider: String?
+    /// Only one host's conversations (the official sidebar's host filter).
+    public var host: UUID?
+    /// `AgentSummary.key` / `scopedProjectKey` values hidden on this device (each host's own list).
+    public var hiddenAgents: Set<String>
+    public var hiddenProjects: Set<String>
+    /// Names of the hosts shown together; with more than one, project sections say which host.
+    public var hostNames: [UUID: String]
+
+    public init(grouping: Grouping = .live, sort: Sort = .activity, filter: Filter = .all, query: String = "",
+                provider: String? = nil, host: UUID? = nil, hiddenAgents: Set<String> = [], hiddenProjects: Set<String> = [],
+                hostNames: [UUID: String] = [:]) {
+        self.grouping = grouping
+        self.sort = sort
+        self.filter = filter
+        self.query = query
+        self.provider = provider
+        self.host = host
+        self.hiddenAgents = hiddenAgents
+        self.hiddenProjects = hiddenProjects
+        self.hostNames = hostNames
+    }
+}
+
+public struct ListSection: Identifiable, Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case pinned
+        case project(key: String)
+        case status(StatusBucket)
+        /// Running or waiting for the user (`.live` grouping).
+        case live
+        /// Everything else (`.live` grouping).
+        case finished
+        case all
+    }
+
+    public var id: String
+    public var kind: Kind
+    public var title: String
+    public var agents: [AgentSummary]
+}
+
+public enum ListArrangement {
+    /// Pinned conversations (their workspace is pinned) come first and leave their usual
+    /// section. Every section, pinned included, follows the chosen sort, so times read in
+    /// order. The archived filter has no pinned section. Agents from several hosts merge into
+    /// one list; `pinnedAt` is keyed by `AgentSummary.pinKey` (the host-scoped workspace id).
+    /// Sub-agents fold under their parent (see `folding`), so counts are of top-level rows.
+    public static func sections(_ agents: some Collection<AgentSummary>, pinnedAt: [String: Double], options: ListOptions) -> [ListSection] {
+        let query = options.query.trimmingCharacters(in: .whitespaces)
+        let matching = agents.filter { agent in
+            !options.hiddenAgents.contains(agent.key)
+                && !options.hiddenProjects.contains(agent.scopedProjectKey)
+                && (options.host == nil || agent.hostID == options.host)
+                && matches(agent, options.filter)
+                && (options.provider == nil || agent.provider == options.provider)
+                && (query.isEmpty || matches(agent, query: query))
+        }
+        let visible = folding(matching, options: options, query: query)
+        var sections: [ListSection] = []
+        var ordered = visible.sorted(by: comparator(options.sort))
+        if options.filter != .archived {
+            let isPinned = { (agent: AgentSummary) in agent.pinKey.map { pinnedAt[$0] != nil } ?? false }
+            let pinned = ordered.filter(isPinned)
+            if !pinned.isEmpty {
+                sections.append(ListSection(id: "pinned", kind: .pinned, title: "置顶", agents: pinned))
+                ordered.removeAll(where: isPinned)
+            }
+        }
+        switch options.grouping {
+        case .none:
+            if !ordered.isEmpty { sections.append(ListSection(id: "all", kind: .all, title: "全部", agents: ordered)) }
+        case .live:
+            let live = ordered.filter(isLive)
+            let finished = ordered.filter { !isLive($0) }
+            if !live.isEmpty { sections.append(ListSection(id: "live", kind: .live, title: "进行中", agents: live)) }
+            if !finished.isEmpty { sections.append(ListSection(id: "finished", kind: .finished, title: "已完成", agents: finished)) }
+        case .status:
+            let groups = Dictionary(grouping: ordered, by: \.bucket)
+            for bucket in statusOrder {
+                if let members = groups[bucket] {
+                    sections.append(ListSection(id: "status:\(bucket.rawValue)", kind: .status(bucket), title: title(for: bucket), agents: members))
+                }
+            }
+        case .project:
+            // `ordered` is already sorted, so each group keeps the order and its first member leads.
+            var keys: [String] = []
+            var groups: [String: [AgentSummary]] = [:]
+            for agent in ordered {
+                let key = agent.scopedProjectKey
+                if groups[key] == nil { keys.append(key) }
+                groups[key, default: []].append(agent)
+            }
+            if options.sort == .name {
+                keys.sort { groups[$0]![0].projectName.localizedStandardCompare(groups[$1]![0].projectName) == .orderedAscending }
+            }
+            sections += keys.map { key in
+                let members = groups[key]!
+                let host = options.hostNames.count > 1 ? members[0].hostID.flatMap { options.hostNames[$0] } : nil
+                let title = host.map { "\(members[0].projectName) · \($0)" } ?? members[0].projectName
+                return ListSection(id: "project:\(key)", kind: .project(key: key), title: title, agents: members)
+            }
+        }
+        return sections
+    }
+
+    /// The plain list (no search, no filter) leaves out a sub-agent whose parent is itself one of its
+    /// rows; the parent's conversation lists it. Searching and filtering show matching children as
+    /// rows of their own, so a child that works or waits is never buried. A child whose parent isn't
+    /// there (archived, past the listed pages, hidden or filtered out) stays a row too.
+    private static func folding(_ agents: [AgentSummary], options: ListOptions, query: String) -> [AgentSummary] {
+        guard options.filter == .all, query.isEmpty else { return agents }
+        let shown = Set(agents.map(\.key))
+        return agents.filter { agent in
+            guard let parent = SubAgentFamily.parentKey(of: agent), parent != agent.key else { return true }
+            return !shown.contains(parent)
+        }
+    }
+
+    /// Working now or waiting for the user: Monocode's "live" sessions.
+    public static func isLive(_ agent: AgentSummary) -> Bool {
+        agent.bucket == .running || agent.bucket == .needsInput
+    }
+
+    /// The header a section shows, or nil for none. Project and status sections are named. An
+    /// ungrouped rest, or the finished section with nothing live above it, is "最近" under a
+    /// pinned section and unnamed when first; finished under a live section is "已完成".
+    public static func headerTitle(at index: Int, in sections: [ListSection]) -> String? {
+        let section = sections[index]
+        switch section.kind {
+        case .all:
+            return index > 0 ? "最近" : nil
+        case .finished:
+            if sections[..<index].contains(where: { $0.kind == .live }) { return section.title }
+            return index > 0 ? "最近" : nil
+        case .pinned, .project, .status, .live:
+            return section.title
+        }
+    }
+
+    /// Most urgent first, the order of the official app's status view.
+    public static let statusOrder: [StatusBucket] = [.needsInput, .failed, .running, .attention, .done]
+
+    public static func title(for bucket: StatusBucket) -> String {
+        switch bucket {
+        case .needsInput: "需要处理"
+        case .failed: "出错"
+        case .running: "运行中"
+        case .attention: "未读"
+        case .done: "已完成"
+        }
+    }
+
+    private static func matches(_ agent: AgentSummary, _ filter: ListOptions.Filter) -> Bool {
+        switch filter {
+        case .all, .archived: true
+        case .running: agent.bucket == .running
+        case .needsInput: agent.bucket == .needsInput
+        case .unread: agent.isUnread
+        }
+    }
+
+    private static func matches(_ agent: AgentSummary, query: String) -> Bool {
+        let fields = [agent.title, agent.projectName, agent.workspaceName, agent.branch, agent.provider]
+            .compactMap { $0 } + agent.labelTexts
+        return fields.contains { $0.localizedStandardContains(query) }
+    }
+
+    /// Holds the list still while a row's dialog is open: every row stays in the section and place
+    /// it had in `held` (so a running row that finishes doesn't jump to 已完成 under its popover),
+    /// with its data from `fresh`. Rows that left disappear; rows that arrived go after the held
+    /// ones, in their own section.
+    public static func holding(_ fresh: [ListSection], in held: [ListSection]) -> [ListSection] {
+        var latest: [String: AgentSummary] = [:]
+        for section in fresh { for agent in section.agents { latest[agent.key] = agent } }
+        let heldKeys = Set(held.flatMap { $0.agents.map(\.key) })
+        var result = held.compactMap { section -> ListSection? in
+            var kept = section
+            kept.agents = section.agents.compactMap { latest[$0.key] }
+            return kept.agents.isEmpty ? nil : kept
+        }
+        for section in fresh {
+            let arrived = section.agents.filter { !heldKeys.contains($0.key) }
+            guard !arrived.isEmpty else { continue }
+            if let index = result.firstIndex(where: { $0.id == section.id }) {
+                result[index].agents += arrived
+            } else {
+                var added = section
+                added.agents = arrived
+                result.append(added)
+            }
+        }
+        return result
+    }
+
+    private static func comparator(_ sort: ListOptions.Sort) -> (AgentSummary, AgentSummary) -> Bool {
+        switch sort {
+        case .activity:
+            return { $0.updatedAt > $1.updatedAt }
+        case .created:
+            return { $0.createdAt > $1.createdAt }
+        case .name:
+            return { $0.displayTitle.localizedStandardCompare($1.displayTitle) == .orderedAscending }
+        case .status:
+            let rank = Dictionary(uniqueKeysWithValues: statusOrder.enumerated().map { ($1, $0) })
+            return { lhs, rhs in
+                rank[lhs.bucket]! != rank[rhs.bucket]! ? rank[lhs.bucket]! < rank[rhs.bucket]! : lhs.updatedAt > rhs.updatedAt
+            }
+        }
+    }
+}

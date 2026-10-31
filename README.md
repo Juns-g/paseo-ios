@@ -1,0 +1,186 @@
+English | [简体中文](README.zh-CN.md)
+
+# Paseo iOS
+
+A native SwiftUI client for iPhone and iPad for the [Paseo](https://github.com/getpaseo/paseo) coding-agent
+daemon. It is built for people who find the official Expo / React Native app slow on long conversations: the
+transcript is a native UIKit view that only lays out what changes and never re-renders the whole
+conversation.
+
+> **Unofficial.** This is an independent project, not affiliated with, sponsored by or endorsed by the Paseo
+> project. It talks to a Paseo daemon you run yourself, through Paseo's own client SDK. The app icon is
+> currently Paseo's own, used temporarily under Apache-2.0, which grants no trademark rights; see
+> [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+> **Language.** The app's interface is in Simplified Chinese only for now.
+
+## Features
+
+- **Several Paseo hosts in one list.** Every enabled host stays connected, and their conversations merge
+  into one list with host badges and a host filter. A LAN address and a relay pairing link for the same
+  daemon merge into one host with two routes: the app picks the faster one, moves to the relay when you
+  leave the local network, and switches back when you return.
+- **Native, incremental transcript.** Markdown is parsed with cmark-gfm into rows. Only the changing tail
+  of a streaming reply is re-parsed, and rows are measured off the main thread. Finished turns fold into
+  one line ("4分12秒 · 编辑 7 个文件"), and a running turn shows a single live progress line.
+- **Inline images.** Images in replies (files on the host, read through the daemon's read-only file
+  access, or `http(s)` / `data:` URLs) show as thumbnails and open full screen with zoom and sharing.
+- **Sub-agents folded under their parent.** Children don't crowd the list. The parent shows how many it
+  has and whether any are working or waiting, and you can move between parent and child.
+- **Sending while a turn runs:** steer the current turn, interrupt it, or queue messages that go out when
+  it ends.
+- **Approval and question cards** for permissions, plans and multi-question forms.
+- **The conversation list:** pinned workspaces, grouping (running / finished, by project, by status), sort,
+  filters, search, swipe actions, context menus, and hiding on this device. Conversations can be
+  archived, renamed and labelled.
+- **New conversations:** pick the host, project, agent profile, provider, model, mode and thinking level.
+  The last choice is remembered, and models can be starred.
+- **iPad:** a sidebar plus detail split view, a centred readable column, form sheets and keyboard
+  shortcuts. iPhone, Slide Over and narrow windows use the single-column layout.
+- **Offline cache:** the list and the last rows of each conversation show at once while the app reconnects.
+
+## Status and compatibility
+
+- **Client SDK:** `@getpaseo/client` 0.14.0-beta.2, bundled into the app.
+- **Daemons tested:** Paseo 0.14.0 and 0.13.2. Features newer daemons add are used only when the daemon
+  reports them, as the official app does.
+- **Devices:** iOS / iPadOS 26 or later. Tested on an iPhone 17 Pro (iOS 27) and an iPad Pro 11-inch
+  (iPadOS 27.2).
+- **Not done yet:**
+  - push notifications;
+  - sending images or files;
+  - worktree isolation and a start branch for new conversations;
+  - terminals and a file browser;
+  - archiving or detaching sub-agents from their parent;
+  - removing labels (the daemon has no way to remove one);
+  - SSH and Unix-socket host addresses;
+  - an English interface.
+
+## Requirements
+
+- macOS with **Xcode 26 or later** (iOS 26 SDK). Tested with Xcode 27.1.
+- [xtool](https://github.com/xtool-org/xtool), which turns the Swift package into an Xcode project:
+  `brew install --cask xtool`.
+- Python 3, for `scripts/add-app-icon.py`.
+- Node.js and npm, only if you rebuild the JavaScript bridge. The built bundle is checked in. Tested with
+  Node 24.
+- An Apple ID to sign the app. A free account works (see below).
+
+## Build
+
+```sh
+git clone https://github.com/Juns-g/paseo-ios.git
+cd paseo-ios
+
+# Optional: rebuild the JavaScript bridge (Sources/PaseoCore/Resources/paseo-bridge.js).
+(cd js && npm ci && npm run build)
+
+# Generate the Xcode project (into xtool/), then add the app icon to it.
+xtool dev generate-xcode-project
+python3 scripts/add-app-icon.py
+```
+
+`scripts/add-app-icon.py` is needed because xtool only copies an icon PNG into the app, which leaves iOS
+without a proper app icon. The script adds the asset catalog (`Resources/Assets.xcassets`) to the
+generated project so Xcode compiles it. Run it again whenever you regenerate the project; running it twice
+is harmless.
+
+Then build and install, either:
+
+- **in Xcode:** open `xtool/PaseoMobile.xcworkspace`, select the `PaseoMobile-App` target, set your team
+  under Signing & Capabilities, pick your device and press Run; or
+- **from the command line:**
+
+  ```sh
+  cd xtool
+  xcodebuild -workspace PaseoMobile.xcworkspace -scheme PaseoMobile-App \
+    -destination generic/platform=iOS -derivedDataPath ../.build/xcode \
+    -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
+    CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM=<your team id> build
+  xcrun devicectl list devices
+  xcrun devicectl device install app --device <device id> \
+    ../.build/xcode/Build/Products/Debug-iphoneos/PaseoMobile-App.app
+  ```
+
+### Tests
+
+```sh
+swift build --build-system native --product PaseoMobilePackageTests
+swift test --build-system native --skip-build
+```
+
+The tests cover PaseoCore (list arrangement, the transcript projection, hosts and routes, sub-agents,
+images and so on) and run on macOS. `--build-system native` keeps SwiftPM from also building the iOS-only
+SwiftUI target for macOS. Recent toolchains warn that the flag is deprecated; it still works.
+
+### Sideloading with a free Apple ID
+
+- Add your Apple ID in Xcode › Settings › Accounts. Its "Personal Team" can sign the app; its team id is
+  shown in the target's Signing & Capabilities.
+- Turn on Developer Mode on the device (Settings › Privacy & Security › Developer Mode).
+- A free team's provisioning profiles expire after **7 days**. Rebuild and reinstall to renew them; the
+  app's data stays.
+- A free team also needs a bundle id of your own (next section).
+
+## Use your own bundle id
+
+The bundle id is set in one place: `bundleID` in `xtool.yml` (currently `page.juns.paseo`, the
+maintainer's). Change it to a reverse-DNS name of your own, then regenerate the project and re-add the
+icon:
+
+```sh
+xtool dev generate-xcode-project
+python3 scripts/add-app-icon.py
+```
+
+Everything else follows from it at run time: queue labels, the log subsystem and the Keychain service name
+(`AppIdentity` in `Sources/PaseoCore/AppIdentity.swift`). Changing the id installs a separate app; hosts
+added in the old one are not carried over.
+
+## Connecting to your daemon
+
+Open the app and add a host, either with a pairing link (through Paseo's relay) or with a direct address.
+
+- **Pairing link (works anywhere, end-to-end encrypted).** The relay is off until you enable it. In Paseo
+  Desktop, open Settings › your host › Pair a device and enable the relay. Or run `paseo daemon pair` on
+  the computer running the daemon. Copy the pairing link and paste it into the app.
+- **Direct address (LAN or Tailscale).** By default the daemon listens on `127.0.0.1:6767`, which the phone
+  can't reach. Make it listen on an address the phone can reach (your LAN or Tailscale IP), then restart
+  it:
+
+  ```sh
+  paseo daemon config set daemon.listen 192.168.1.20:6767
+  paseo daemon restart
+  ```
+
+  Then enter `192.168.1.20:6767` in the app (a `ws://` or `wss://` URL also works). If the daemon has a
+  password, add it as `ws://192.168.1.20:6767?password=…`. The first direct connection asks for Local
+  Network access.
+- **Both.** Add the address and the pairing link of the same daemon and they become two routes of one
+  host. On the local network it uses the direct route; elsewhere, the relay.
+
+See Paseo's [connectivity guide](https://github.com/getpaseo/paseo/blob/main/public-docs/connectivity.md)
+for more.
+
+## Architecture
+
+The app does not reimplement Paseo's protocol. Paseo's official client SDK, including its end-to-end
+encryption, is bundled with esbuild and runs inside JavaScriptCore, one runtime per host. Swift provides the
+host APIs it needs (WebSocket, timers, randomness) and receives shaped, coalesced events over a single
+ordered channel. Swift then folds the timeline, projects it into Markdown rows, lays them out on a background
+queue and draws them in a recycling UIKit scroll view. The native transcript and much of the conversation
+UI are adapted from Monocode's native client. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the details,
+the debug launch arguments and the read-only probe used to check the app against a real daemon.
+
+## Credits and licence
+
+- [Paseo](https://github.com/getpaseo/paseo) (Apache-2.0): its client SDK is bundled, and the data semantics,
+  several behaviours and the current icon come from its official app.
+- [Monocode](https://github.com/hardbeat920/monocode) (MIT): the native transcript, list rows, running cues,
+  composer and cards are adapted from its native mobile client.
+- Swift packages: [swift-cmark](https://github.com/swiftlang/swift-cmark),
+  [swift-markdown-ui](https://github.com/gonzalezreal/swift-markdown-ui) and
+  [NetworkImage](https://github.com/gonzalezreal/NetworkImage).
+
+Paseo iOS is licensed under the [Apache License 2.0](LICENSE). Adapted files say where they come from, and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) has every source and licence text.

@@ -1,0 +1,1068 @@
+// Swift ↔ Paseo SDK facade. Swift calls `__paseo.call(id, method, argsJson)` and gets
+// a JSON reply via `__native.reply`; already-shaped, coalesced events arrive via `__native.post`.
+// Swift never sees raw protocol frames.
+import { native } from "./polyfills";
+import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { parseHostTarget } from "@getpaseo/protocol/host-target";
+import { deriveAgentStateBucket } from "@getpaseo/protocol/agent-state-bucket";
+import { getParentAddressFromLabels, PARENT_SERVER_ID_LABEL } from "@getpaseo/protocol/agent-labels";
+import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
+
+declare const __SDK_VERSION__: string;
+
+const TIMELINE_PAGE = 60;
+const DIRECTORY_PAGE = 200;
+const DIRECTORY_MAX_PAGES = 5;
+const ARCHIVED_MAX_PAGES = 20;
+const TIMELINE_FLUSH_MS = 100;
+const DIRECTORY_FLUSH_MS = 250;
+const TOOL_DETAIL_LIMIT = 4000;
+const CONNECT_TIMEOUT_MS = 20000;
+
+// Mirrors the monocode prototype: opt in only to what this client handles. Notification and
+// plugin items are accepted because the daemon otherwise drops them from the seq stream,
+// which would look like gaps; plugin items are simply not rendered.
+const CAPABILITIES = {
+  [CLIENT_CAPS.helloRejection]: true,
+  [CLIENT_CAPS.ownedSubscriptions]: true,
+  [CLIENT_CAPS.explicitEventSubscriptions]: true,
+  [CLIENT_CAPS.allProviders]: true,
+  [CLIENT_CAPS.selectiveAgentTimeline]: true,
+  [CLIENT_CAPS.reasoningMergeEnum]: true,
+  [CLIENT_CAPS.timelineNotifications]: true,
+  [CLIENT_CAPS.pluginTimelineItems]: true,
+  [CLIENT_CAPS.timelineReplacementInvalidation]: true,
+};
+
+const silentLogger = {
+  debug() {},
+  info() {},
+  warn(obj: object, msg?: string) {
+    native.log("warn", `${msg ?? ""} ${safeMessage(obj)}`);
+  },
+  error(obj: object, msg?: string) {
+    native.log("error", `${msg ?? ""} ${safeMessage(obj)}`);
+  },
+  trace() {},
+  child() {
+    return silentLogger;
+  },
+};
+
+function safeMessage(value: unknown): string {
+  if (value instanceof Error) return value.message;
+  if (value && typeof value === "object" && "err" in value) return safeMessage((value as any).err);
+  return "";
+}
+
+const emit = (event: object) => native.post(JSON.stringify(event));
+const stamp = (value: string | null | undefined) => {
+  const ms = value ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) ? ms : null;
+};
+
+// ---------------------------------------------------------------- agents
+
+type Entry = { agent: any; project?: any };
+
+function summarize({ agent, project }: Entry) {
+  const status = agent.activeTurn ? "running" : agent.status;
+  const pending: any[] = agent.pendingPermissions ?? [];
+  rememberPermissions(agent.id, pending);
+  const labels: Record<string, string> = agent.labels ?? {};
+  return {
+    id: agent.id,
+    // The agent's own title (usually its first prompt); the Paseo title is the workspace name.
+    title: agent.title || null,
+    provider: agent.provider,
+    model: agent.model ?? null,
+    cwd: agent.cwd,
+    projectKey: project?.projectKey ?? agent.cwd,
+    projectName: project?.projectName ?? agent.cwd.split("/").pop() ?? agent.cwd,
+    workspaceName: project?.workspaceName ?? null,
+    status,
+    bucket: deriveAgentStateBucket({
+      status,
+      pendingPermissionCount: pending.length,
+      requiresAttention: agent.requiresAttention,
+      attentionReason: agent.attentionReason,
+    }),
+    createdAt: stamp(agent.createdAt) ?? 0,
+    updatedAt: stamp(agent.updatedAt) ?? 0,
+    lastUserMessageAt: stamp(agent.lastUserMessageAt),
+    lastError: agent.lastError ?? null,
+    archivedAt: stamp(agent.archivedAt),
+    workspaceId: rememberWorkspace(agent.id, agent.workspaceId ?? null),
+    branch: project?.checkout?.currentBranch ?? null,
+    // Paseo's own bookkeeping labels (parent agent, open tabs…) are not the user's tags.
+    labels: Object.fromEntries(Object.entries(labels).filter(([key]) => !key.startsWith("paseo."))),
+    ...parentOf(agent, labels),
+    attentionReason: agent.requiresAttention ? agent.attentionReason ?? null : null,
+    modeId: agent.currentModeId ?? null,
+    modes: (agent.availableModes ?? []).map((m: any) => ({ id: m.id, label: m.label })),
+    thinkingOptionId: agent.effectiveThinkingOptionId ?? agent.thinkingOptionId ?? null,
+    contextUsedTokens: agent.lastUsage?.contextWindowUsedTokens ?? null,
+    contextMaxTokens: agent.lastUsage?.contextWindowMaxTokens ?? null,
+    pendingPermissions: pending.map(summarizePermission),
+  };
+}
+
+/**
+ * The parent, as the official app derives it (`normalizeAgentSnapshot`): the trimmed
+ * `paseo.parent-agent-id` label, only when its server label is absent or names this daemon. A
+ * `parentAgentId` field, should a daemon ever send one, is the fallback.
+ */
+function parentOf(agent: any, labels: Record<string, string>) {
+  const serverId: string = client?.getLastServerInfoMessage()?.serverId ?? "";
+  const parent = getParentAddressFromLabels(labels, serverId);
+  const wire = typeof agent.parentAgentId === "string" && agent.parentAgentId.trim() ? agent.parentAgentId.trim() : null;
+  const serverLabel = labels[PARENT_SERVER_ID_LABEL];
+  return {
+    parentAgentId: parent ? (parent.serverId === serverId ? parent.agentId : null) : wire,
+    parentServerId: typeof serverLabel === "string" && serverLabel.trim() ? serverLabel.trim() : null,
+  };
+}
+
+// The raw pending requests by agent, so a response can carry the original input and the provider's
+// permission suggestions back without shipping them through the app.
+const pendingRequests = new Map<string, Map<string, any>>();
+
+function rememberPermissions(agentId: string, pending: any[]) {
+  if (pending.length === 0) pendingRequests.delete(agentId);
+  else pendingRequests.set(agentId, new Map(pending.map((p) => [p.id, p])));
+}
+
+const PERMISSION_INPUT_LIMIT = 6000;
+
+function prettyInput(input: unknown): string | null {
+  if (input == null || (typeof input === "object" && Object.keys(input as object).length === 0)) return null;
+  let text: string;
+  try {
+    text = typeof input === "string" ? input : JSON.stringify(input, null, 2);
+  } catch {
+    return null;
+  }
+  return text.length > PERMISSION_INPUT_LIMIT ? `${text.slice(0, PERMISSION_INPUT_LIMIT)}\n…` : text;
+}
+
+// Mirrors the official app's parseQuestionFormQuestions (components/question-form-card-core.ts).
+function parseQuestions(input: any): any[] | null {
+  if (!input || !Array.isArray(input.questions)) return null;
+  const questions: any[] = [];
+  for (const q of input.questions) {
+    if (!q || typeof q.question !== "string" || typeof q.header !== "string" || !Array.isArray(q.options)) return null;
+    const options: any[] = [];
+    for (const o of q.options) {
+      if (!o || typeof o.label !== "string") return null;
+      options.push({ label: o.label, description: typeof o.description === "string" ? o.description : null });
+    }
+    questions.push({
+      header: q.header,
+      question: q.question,
+      options,
+      multiSelect: q.multiSelect === true,
+      allowOther: q.allowOther === true || q.isOther === true,
+      allowEmpty: q.allowEmpty === true,
+      placeholder: typeof q.placeholder === "string" ? q.placeholder : null,
+      dismissLabel: typeof q.dismissLabel === "string" ? q.dismissLabel : null,
+    });
+  }
+  return questions.length > 0 ? questions : null;
+}
+
+// Only Claude's "addRules" allow suggestions make "本次会话允许" mean what it says; its other
+// suggestion types (setMode, addDirectories, replace/remove) are dropped or broader than one rule.
+function sessionRules(p: any): any[] {
+  const suggestions: any[] = Array.isArray(p?.suggestions) ? p.suggestions : [];
+  return suggestions.filter((s) => s?.type === "addRules" && s?.behavior === "allow" && Array.isArray(s.rules) && s.rules.length > 0);
+}
+
+function sessionRuleText(p: any): string | null {
+  const rules = sessionRules(p).flatMap((s) => s.rules);
+  if (rules.length === 0) return null;
+  return rules
+    .map((r: any) => (typeof r?.ruleContent === "string" && r.ruleContent ? `${r.toolName}(${r.ruleContent})` : String(r?.toolName ?? "")))
+    .filter(Boolean)
+    .join("、");
+}
+
+function summarizePermission(p: any) {
+  const questions = p.kind === "question" ? parseQuestions(p.input) : null;
+  const plan = typeof p.metadata?.planText === "string" ? p.metadata.planText : p.input?.plan;
+  return {
+    id: p.id,
+    kind: p.kind,
+    title: p.title || p.name,
+    description: p.description ?? null,
+    actions: (p.actions ?? []).map((a: any) => ({
+      id: a.id,
+      label: a.label,
+      behavior: a.behavior,
+      variant: a.variant ?? null,
+      intent: a.intent ?? null,
+    })),
+    name: p.name ?? null,
+    inputText: questions || p.kind === "plan" ? null : prettyInput(p.input),
+    planText: p.kind === "plan" && typeof plan === "string" ? plan : null,
+    questions,
+    canAllowForSession: sessionRules(p).length > 0,
+    sessionRule: sessionRuleText(p),
+  };
+}
+
+/** agentId → workspaceId, so a workspace's new title reaches its agents. */
+const agentWorkspaces = new Map<string, string>();
+
+function rememberWorkspace(agentId: string, workspaceId: string | null) {
+  if (workspaceId) agentWorkspaces.set(agentId, workspaceId);
+  else agentWorkspaces.delete(agentId);
+  return workspaceId;
+}
+
+/**
+ * A workspace title changed (a rename anywhere, or the title the daemon generates). Agent updates
+ * carry it only when the agent itself changes, so patch the remembered placements and tell Swift.
+ */
+function applyWorkspaceName(workspaceId: string, name: unknown) {
+  if (typeof name !== "string" || !name.trim()) return;
+  let changed = false;
+  for (const [agentId, id] of agentWorkspaces) {
+    if (id !== workspaceId) continue;
+    const project = projects.get(agentId);
+    if (!project || project.workspaceName === name) continue;
+    projects.set(agentId, { ...project, workspaceName: name });
+    changed = true;
+  }
+  if (changed) emit({ type: "workspaceName", workspaceId, name });
+}
+
+// ---------------------------------------------------------------- timeline rows
+
+type Row = {
+  id: string;
+  seq: number;
+  kind: string;
+  text: string;
+  time: number;
+  turnId?: string;
+  tool?: { name: string; kind: string; status: string; summary: string; detail: string; path?: string };
+};
+
+const clip = (text: unknown) => {
+  const s = typeof text === "string" ? text : text == null ? "" : JSON.stringify(text);
+  return s.length > TOOL_DETAIL_LIMIT ? `${s.slice(0, TOOL_DETAIL_LIMIT)}\n…` : s;
+};
+
+function toolSummary(item: any): string {
+  const d = item.detail ?? {};
+  const fromDetail: Record<string, unknown> = {
+    shell: d.command,
+    read: d.filePath,
+    edit: d.filePath,
+    write: d.filePath,
+    search: d.query,
+    fetch: d.url,
+    worktree_setup: d.branchName,
+    sub_agent: d.description ?? d.subAgentType,
+    plain_text: d.label ?? d.text,
+    plan: "计划",
+  };
+  const value = item.metadata?.title ?? fromDetail[d.type] ?? "";
+  return String(value).split("\n")[0].slice(0, 200);
+}
+
+function toolDetail(item: any): string {
+  const d = item.detail ?? {};
+  const value =
+    d.output ?? d.unifiedDiff ?? d.content ?? d.result ?? d.log ?? d.text ??
+    (d.type === "unknown" ? d.output ?? d.input : undefined) ?? item.error;
+  return clip(value);
+}
+
+function shapeRow(item: any, seq: number, time: number, turnId?: string): Row | null {
+  const base = { id: String(seq), seq, time, ...(turnId ? { turnId } : {}) };
+  switch (item.type) {
+    case "user_message":
+      return { ...base, kind: "user", text: item.text ?? "" };
+    case "assistant_message":
+      return { ...base, kind: "assistant", text: item.text ?? "" };
+    case "reasoning":
+      return { ...base, kind: "reasoning", text: item.text ?? "" };
+    case "tool_call":
+      return {
+        ...base,
+        kind: "tool",
+        text: "",
+        tool: {
+          name: item.name,
+          kind: item.detail?.type ?? "unknown",
+          status: item.status,
+          summary: toolSummary(item),
+          detail: toolDetail(item),
+          ...(typeof item.detail?.filePath === "string" ? { path: item.detail.filePath } : {}),
+        },
+      };
+    case "todo":
+      return {
+        ...base,
+        kind: "todo",
+        text: (item.items ?? []).map((t: any) => `${t.completed ? "☑" : "☐"} ${t.text}`).join("\n"),
+      };
+    case "error":
+      return { ...base, kind: "error", text: item.message ?? "" };
+    case "notification":
+      return { ...base, kind: item.level === "error" ? "error" : "notice", text: item.message ?? "" };
+    case "compaction":
+      return { ...base, kind: "notice", text: item.status === "loading" ? "正在压缩上下文…" : "上下文已压缩" };
+    default:
+      return null;
+  }
+}
+
+/** Same rule as the daemon's tool-lifecycle projection: later fields win, a known detail beats "unknown". */
+function mergeToolCall(existing: any, incoming: any) {
+  const detail = incoming.detail?.type === "unknown" && existing.detail?.type !== "unknown" ? existing.detail : incoming.detail;
+  return { ...existing, ...incoming, detail, metadata: { ...existing.metadata, ...incoming.metadata } };
+}
+
+interface Timeline {
+  agentId: string;
+  epoch: string;
+  endSeq: number;
+  startCursor: any;
+  hasOlder: boolean;
+  /** Last displayed row and its last source seq, for daemon-identical chunk merging. */
+  last: { row: Row; item: any; turnId?: string; seqEnd: number } | null;
+  tools: Map<string, { row: Row; item: any; turnId?: string }>;
+  dirty: Map<string, Row>;
+  flushTimer: number | null;
+  loading: boolean;
+  /** Bumped by every tail load, so an older page fetched across a reload is discarded. */
+  generation: number;
+  buffered: any[];
+  subscription: any;
+}
+
+// ---------------------------------------------------------------- session
+
+let client: DaemonClient | null = null;
+let stopStatus: (() => void) | null = null;
+let directory: any = null;
+const projects = new Map<string, any>();
+const pendingAgents = new Map<string, object>();
+const removedAgents = new Set<string>();
+let directoryTimer: number | null = null;
+let workspaceDirectory: any = null;
+/** workspaceId → pinnedAt (ms) for pinned workspaces only. */
+const pins = new Map<string, number>();
+const timelines = new Map<string, Timeline>();
+
+function requireClient(): DaemonClient {
+  if (!client) throw new Error("未连接");
+  return client;
+}
+
+type ClientOptions = { target: string; clientId: string; appVersion?: string; reconnect?: boolean };
+
+function makeClient({ target, clientId, appVersion, reconnect }: ClientOptions) {
+  const host = parseHostTarget(target);
+  if (host.kind !== "socket" || host.socketPath) throw new Error("仅支持 host:port、ws(s):// 或配对链接");
+  const offer = host.offer;
+  const next = new DaemonClient({
+    url: host.url,
+    clientId,
+    clientType: "mobile",
+    appVersion,
+    ...(host.password ? { password: host.password } : {}),
+    ...(offer
+      ? {
+          e2ee: {
+            enabled: true,
+            daemonPublicKeyB64: offer.daemonPublicKeyB64,
+            ...(offer.minimumSecurityMode ? { minimumMode: offer.minimumSecurityMode } : {}),
+          },
+        }
+      : {}),
+    suppressSendErrors: true,
+    reconnect: { enabled: reconnect !== false, baseDelayMs: 500, maxDelayMs: 5000 },
+    connectTimeoutMs: 15000,
+    capabilities: CAPABILITIES,
+    logger: silentLogger,
+  } as any);
+  return { client: next as DaemonClient, transport: offer ? "relay" : "direct" };
+}
+
+function describe(next: DaemonClient, transport: string, connectMs: number | null) {
+  const info: any = next.getLastServerInfoMessage();
+  const features = info?.features ?? {};
+  return {
+    serverId: info?.serverId ?? null,
+    version: info?.version ?? null,
+    transport,
+    sdkVersion: __SDK_VERSION__,
+    canPin: features.workspacePinning === true,
+    canMarkUnread: features.workspaceMarkUnread === true,
+    connectMs,
+  };
+}
+
+/** Routes of one host connecting side by side (LAN and relay race); the winner is adopted. */
+type Candidate = { client: DaemonClient; transport: string; abort: (error: Error) => void };
+const candidates = new Map<string, Candidate>();
+
+/** Connects one route without making it the active client. */
+async function attempt({ slot, ...options }: ClientOptions & { slot: string }) {
+  dropAttempt({ slot });
+  const started = Date.now();
+  const { client: next, transport } = makeClient(options);
+  let abort!: (error: Error) => void;
+  const aborted = new Promise<never>((_, reject) => {
+    abort = reject;
+  });
+  aborted.catch(() => {});
+  candidates.set(slot, { client: next, transport, abort });
+  let timer: number | undefined;
+  try {
+    await Promise.race([
+      next.connect(),
+      aborted,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(next.lastError ?? "连接超时")), CONNECT_TIMEOUT_MS) as any;
+      }),
+    ]);
+  } catch (error) {
+    // Never leave a half-connected client retrying behind the caller's back.
+    if (candidates.get(slot)?.client === next) candidates.delete(slot);
+    void next.close().catch(() => {});
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (candidates.get(slot)?.client !== next) {
+    void next.close().catch(() => {});
+    throw new Error("已取消");
+  }
+  return describe(next, transport, Date.now() - started);
+}
+
+function dropAttempt({ slot }: { slot: string }) {
+  const candidate = candidates.get(slot);
+  if (!candidate) return {};
+  candidates.delete(slot);
+  candidate.abort(new Error("已取消"));
+  void candidate.client.close().catch(() => {});
+  return {};
+}
+
+function dropAttempts() {
+  for (const slot of [...candidates.keys()]) dropAttempt({ slot });
+  return {};
+}
+
+/**
+ * Makes a connected attempt the active client (switching routes, or the first connect); every
+ * other attempt is dropped. Swift then lists agents and reopens timelines on it.
+ */
+async function adopt({ slot }: { slot: string }) {
+  const chosen = candidates.get(slot);
+  if (!chosen) throw new Error("线路已断开");
+  candidates.delete(slot);
+  dropAttempts();
+  await disconnect();
+  const next = chosen.client;
+  client = next;
+  stopStatus = next.subscribeConnectionStatus((state: any) => {
+    if (client !== next) return;
+    emit({ type: "connection", status: state.status, error: next.lastError ?? null });
+  });
+  return describe(next, chosen.transport, null);
+}
+
+/** Connects once to learn which daemon a target reaches (adding a host or a route), then closes. */
+async function probe(options: ClientOptions) {
+  const slot = `probe:${crypto.randomUUID()}`;
+  try {
+    return await attempt({ ...options, reconnect: false, slot });
+  } finally {
+    dropAttempt({ slot });
+  }
+}
+
+/** One route: attempt, then adopt (paseo-probe and single-route hosts). */
+async function connect(options: ClientOptions) {
+  await attempt({ ...options, slot: "connect" });
+  return adopt({ slot: "connect" });
+}
+
+async function disconnect() {
+  const current = client;
+  if (!current) return {};
+  client = null;
+  stopStatus?.();
+  stopStatus = null;
+  // Release daemon-side subscriptions while the socket is still up; close() rejects in-flight RPCs.
+  const releases = [...timelines.values()].map(closeTimelineState);
+  if (directory) releases.push(directory.release());
+  if (workspaceDirectory) releases.push(workspaceDirectory.release());
+  timelines.clear();
+  directory = null;
+  workspaceDirectory = null;
+  pins.clear();
+  // A dead route (the reason for a switch) may never answer; don't hold the new one up.
+  await Promise.race([Promise.allSettled(releases), new Promise((done) => setTimeout(done, 1500))]);
+  projects.clear();
+  agentWorkspaces.clear();
+  pendingAgents.clear();
+  removedAgents.clear();
+  await current.close();
+  return {};
+}
+
+async function listAgents() {
+  const c = requireClient();
+  void directory?.release().catch(() => {});
+  const query = { sort: [{ key: "updated_at", direction: "desc" }], page: { limit: DIRECTORY_PAGE } } as const;
+  const first: any = await c.fetchAgents({ ...query, subscribe: {} } as any);
+  directory = first.subscription;
+  let initial = true;
+  directory.subscribe({
+    snapshot: (snapshot: any) => {
+      // Re-snapshot after reconnect: the daemon re-sends the first page; rebuild everything.
+      if (initial) return;
+      void publishDirectory(c, query, snapshot).catch((error) =>
+        native.log("warn", `directory refresh failed: ${safeMessage(error)}`),
+      );
+    },
+    update: (message: any) => {
+      if (message.type !== "agent_update") return;
+      const p = message.payload;
+      const id = p.kind === "upsert" ? p.agent.id : p.agentId;
+      liveUpdated.add(id);
+      if (p.kind === "upsert") {
+        if (p.project) projects.set(id, p.project);
+        removedAgents.delete(id);
+        pendingAgents.set(id, summarize({ agent: p.agent, project: projects.get(id) }));
+      } else {
+        pendingAgents.delete(id);
+        removedAgents.add(id);
+      }
+      directoryTimer ??= setTimeout(flushDirectory, DIRECTORY_FLUSH_MS) as any;
+    },
+  });
+  initial = false;
+  return { count: await publishDirectory(c, query, first) };
+}
+
+/** Agents with a live update since the current listing began; later pages must not overwrite them. */
+const liveUpdated = new Set<string>();
+
+/**
+ * Emits the first page as the snapshot right away (first paint over a slow relay needs
+ * one page), then each further page as upserts. State travels only on the ordered
+ * event channel, so a later live update is never overtaken by an older snapshot.
+ */
+async function publishDirectory(c: DaemonClient, query: object, first: any) {
+  liveUpdated.clear();
+  const shape = (entries: Entry[]) => {
+    for (const e of entries) projects.set(e.agent.id, e.project);
+    return entries.filter((e) => !e.agent.internal && !liveUpdated.has(e.agent.id)).map(summarize);
+  };
+  let count = first.entries.length;
+  emit({ type: "agents", reset: true, upserts: shape(first.entries), removals: [] });
+  let page = first;
+  for (let n = 1; n < DIRECTORY_MAX_PAGES && page.pageInfo?.hasMore && page.pageInfo.nextCursor; n++) {
+    page = await c.fetchAgents({ ...query, page: { limit: DIRECTORY_PAGE, cursor: page.pageInfo.nextCursor } } as any);
+    count += page.entries.length;
+    emit({ type: "agents", reset: false, upserts: shape(page.entries), removals: [] });
+  }
+  return count;
+}
+
+function flushDirectory() {
+  directoryTimer = null;
+  if (!pendingAgents.size && !removedAgents.size) return;
+  emit({ type: "agents", reset: false, upserts: [...pendingAgents.values()], removals: [...removedAgents] });
+  pendingAgents.clear();
+  removedAgents.clear();
+}
+
+// ---------------------------------------------------------------- pins
+
+/**
+ * The daemon pins workspaces, not agents; on a typical host each conversation has its own
+ * workspace. Only pinned ids reach Swift: a full set after paging, then single changes.
+ */
+async function listPins() {
+  const c = requireClient();
+  void workspaceDirectory?.release().catch(() => {});
+  const query = { page: { limit: DIRECTORY_PAGE } };
+  const first: any = await c.fetchWorkspaces({ ...query, subscribe: {} } as any);
+  workspaceDirectory = first.subscription;
+  const live = new Set<string>();
+  const setPin = (id: string, pinnedAt: number | null) => {
+    if ((pins.get(id) ?? null) === pinnedAt) return false;
+    if (pinnedAt === null) pins.delete(id);
+    else pins.set(id, pinnedAt);
+    return true;
+  };
+  let initial = true;
+  workspaceDirectory.subscribe({
+    snapshot: (snapshot: any) => {
+      if (initial) return;
+      void publishPins(c, query, snapshot, live).catch((error) =>
+        native.log("warn", `pin refresh failed: ${safeMessage(error)}`),
+      );
+    },
+    update: (message: any) => {
+      if (message.type !== "workspace_update") return;
+      const p = message.payload;
+      const id = p.kind === "upsert" ? p.workspace.id : p.id;
+      live.add(id);
+      const pinnedAt = p.kind === "upsert" ? stamp(p.workspace.pinnedAt) : null;
+      if (p.kind === "upsert") applyWorkspaceName(id, p.workspace.name);
+      if (setPin(id, pinnedAt)) emit({ type: "pins", reset: false, pins: { [id]: pinnedAt } });
+    },
+  });
+  initial = false;
+  await publishPins(c, query, first, live);
+  return { count: pins.size };
+
+  async function publishPins(c: DaemonClient, query: any, first: any, live: Set<string>) {
+    live.clear();
+    const paged = new Map<string, number>();
+    const take = (entries: any[]) => {
+      for (const w of entries) if (w.pinnedAt) paged.set(w.id, stamp(w.pinnedAt) ?? 0);
+    };
+    take(first.entries);
+    let page = first;
+    for (let n = 1; n < DIRECTORY_MAX_PAGES && page.pageInfo?.hasMore && page.pageInfo.nextCursor; n++) {
+      page = await c.fetchWorkspaces({ ...query, page: { limit: DIRECTORY_PAGE, cursor: page.pageInfo.nextCursor } } as any);
+      take(page.entries);
+    }
+    // Live updates seen while paging are newer than the pages.
+    for (const id of [...pins.keys()]) if (!live.has(id)) pins.delete(id);
+    for (const [id, at] of paged) if (!live.has(id)) pins.set(id, at);
+    emit({ type: "pins", reset: true, pins: Object.fromEntries(pins) });
+  }
+}
+
+/** Archived agents are outside the live directory; fetched on demand. */
+async function listArchived() {
+  const c = requireClient();
+  const agents: any[] = [];
+  let cursor: string | undefined;
+  // Live and archived agents page together, so this walks further than the live list.
+  for (let n = 0; n < ARCHIVED_MAX_PAGES; n++) {
+    const page: any = await c.fetchAgents({
+      filter: { includeArchived: true },
+      sort: [{ key: "updated_at", direction: "desc" }],
+      page: { limit: DIRECTORY_PAGE, ...(cursor ? { cursor } : {}) },
+    } as any);
+    for (const e of page.entries) if (e.agent.archivedAt && !e.agent.internal) agents.push(summarize(e));
+    if (!page.pageInfo?.hasMore || !page.pageInfo.nextCursor) return { agents };
+    cursor = page.pageInfo.nextCursor;
+  }
+  native.log("warn", `archived list capped at ${ARCHIVED_MAX_PAGES} pages`);
+  return { agents };
+}
+
+// ---------------------------------------------------------------- timeline ops
+
+function fetchPage(agentId: string, extra: object) {
+  return requireClient().fetchAgentTimeline(agentId, {
+    projection: "projected",
+    wholeTurns: true,
+    limit: TIMELINE_PAGE,
+    ...extra,
+  } as any) as Promise<any>;
+}
+
+function shapeEntries(entries: any[]): Row[] {
+  const rows: Row[] = [];
+  for (const e of entries) {
+    const row = shapeRow(e.item, e.seqStart, stamp(e.timestamp) ?? 0, e.turnId);
+    if (row) rows.push(row);
+  }
+  return rows;
+}
+
+/** Fetch the tail and rebase live merge state on it. Stream events seen meanwhile are replayed. */
+async function loadTail(t: Timeline) {
+  t.loading = true;
+  t.generation++;
+  try {
+    const page = await fetchPage(t.agentId, { direction: "tail" });
+    if (page.error) throw new Error(page.error);
+    t.epoch = page.epoch;
+    t.startCursor = page.startCursor;
+    t.hasOlder = page.hasOlder;
+    t.endSeq = Math.max(page.endCursor?.seq ?? 0, ...page.entries.map((e: any) => e.seqEnd));
+    t.tools.clear();
+    t.dirty.clear();
+    t.last = null;
+    const rows = shapeEntries(page.entries);
+    for (const e of page.entries) {
+      const row = rows.find((r) => r.seq === e.seqStart);
+      if (!row) continue;
+      if (e.item.type === "tool_call") t.tools.set(e.item.callId, { row, item: e.item, turnId: e.turnId });
+      t.last = { row, item: e.item, turnId: e.turnId, seqEnd: e.seqEnd };
+    }
+    return { epoch: t.epoch, rows, hasOlder: t.hasOlder };
+  } finally {
+    t.loading = false;
+    const replay = t.buffered.splice(0);
+    for (const payload of replay) applyStream(t, payload);
+  }
+}
+
+function reload(t: Timeline) {
+  if (t.loading) return;
+  void loadTail(t)
+    .then((page) => {
+      if (timelines.get(t.agentId) === t) emit({ type: "timeline", agentId: t.agentId, reset: true, ...page });
+    })
+    .catch((error) => emit({ type: "timelineError", agentId: t.agentId, error: safeMessage(error) }));
+}
+
+function applyStream(t: Timeline, payload: any) {
+  const { event, seq, epoch, timestamp } = payload;
+  if (event.type !== "timeline" || typeof seq !== "number") return;
+  if (t.loading) return void t.buffered.push(payload);
+  if (!t.epoch) return; // the first tail load failed; only an explicit reopen retries
+  if (epoch && epoch !== t.epoch) return reload(t);
+  if (seq <= t.endSeq) return;
+  if (seq > t.endSeq + 1) return reload(t);
+  t.endSeq = seq;
+
+  const item = event.item;
+  const turnId: string | undefined = event.turnId;
+  const time = stamp(timestamp) ?? Date.now();
+  const last = t.last;
+  const chunk = item.type === "assistant_message" || item.type === "reasoning";
+  const tool = item.type === "tool_call" ? t.tools.get(item.callId) : undefined;
+  if (
+    chunk && last && last.item.type === item.type && last.turnId === turnId && last.seqEnd + 1 === seq &&
+    (item.type !== "assistant_message" || item.messageId === undefined || item.messageId === last.item.messageId)
+  ) {
+    last.row.text += item.text ?? "";
+    last.row.time = time;
+    last.seqEnd = seq;
+    t.dirty.set(last.row.id, last.row);
+  } else if (tool && tool.turnId === turnId) {
+    tool.item = mergeToolCall(tool.item, item);
+    const merged = shapeRow(tool.item, tool.row.seq, time, turnId)!;
+    Object.assign(tool.row, merged);
+    if (last?.row === tool.row) last.seqEnd = seq;
+    t.dirty.set(tool.row.id, tool.row);
+  } else {
+    const row = shapeRow(item, seq, time, turnId);
+    if (!row) return;
+    if (item.type === "tool_call") t.tools.set(item.callId, { row, item, turnId });
+    t.last = { row, item, turnId, seqEnd: seq };
+    t.dirty.set(row.id, row);
+  }
+  t.flushTimer ??= setTimeout(() => flushTimeline(t), TIMELINE_FLUSH_MS) as any;
+}
+
+function flushTimeline(t: Timeline) {
+  t.flushTimer = null;
+  if (!t.dirty.size || timelines.get(t.agentId) !== t) return;
+  emit({ type: "timeline", agentId: t.agentId, epoch: t.epoch, reset: false, rows: [...t.dirty.values()] });
+  t.dirty.clear();
+}
+
+async function openTimeline({ agentId }: { agentId: string }) {
+  const c = requireClient();
+  const existing = timelines.get(agentId);
+  if (existing) void closeTimelineState(existing).catch(() => {});
+  const t: Timeline = {
+    agentId,
+    epoch: "",
+    endSeq: 0,
+    startCursor: null,
+    hasOlder: false,
+    last: null,
+    tools: new Map(),
+    dirty: new Map(),
+    flushTimer: null,
+    loading: true,
+    generation: 0,
+    buffered: [],
+    subscription: null,
+  };
+  timelines.set(agentId, t);
+  // Subscribe first so nothing between the tail read and live delivery is lost.
+  t.subscription = c.subscribeAgentTimeline(agentId, (message: any) => {
+    if (timelines.get(agentId) !== t) return;
+    if (message.type === "agent_stream") applyStream(t, message.payload);
+    else if (message.type === "agent.timeline.replacement" || message.type === "agent.timeline.subscription_restored") reload(t);
+    else if (message.type === "agent.timeline.error") emit({ type: "timelineError", agentId, error: message.payload.error });
+  });
+  await t.subscription.ready;
+  const page = await loadTail(t);
+  emit({ type: "timeline", agentId, reset: true, ...page });
+  return { count: page.rows.length };
+}
+
+async function loadOlder({ agentId }: { agentId: string }) {
+  const t = timelines.get(agentId);
+  if (!t) throw new Error("会话未打开");
+  if (!t.hasOlder || !t.startCursor) return { epoch: t.epoch, rows: [], hasOlder: false };
+  const generation = t.generation;
+  const page = await fetchPage(agentId, { direction: "before", cursor: t.startCursor });
+  if (page.error) throw new Error(page.error);
+  if (generation !== t.generation) return { epoch: t.epoch, rows: [], hasOlder: t.hasOlder };
+  if (page.epoch !== t.epoch || page.reset || page.staleCursor) {
+    reload(t);
+    return { epoch: t.epoch, rows: [], hasOlder: t.hasOlder };
+  }
+  t.startCursor = page.startCursor;
+  t.hasOlder = page.hasOlder;
+  return { epoch: t.epoch, rows: shapeEntries(page.entries), hasOlder: t.hasOlder };
+}
+
+function closeTimelineState(t: Timeline): Promise<void> {
+  if (t.flushTimer !== null) clearTimeout(t.flushTimer);
+  return t.subscription?.release() ?? Promise.resolve();
+}
+
+async function closeTimeline({ agentId }: { agentId: string }) {
+  const t = timelines.get(agentId);
+  if (t) {
+    timelines.delete(agentId);
+    await closeTimelineState(t);
+  }
+  return {};
+}
+
+// ---------------------------------------------------------------- actions
+
+async function sendMessage({ agentId, text, steer, messageId }: { agentId: string; text: string; steer?: boolean; messageId?: string }) {
+  const result = await requireClient().sendAgentMessage(agentId, text, {
+    messageId: messageId || crypto.randomUUID(),
+    activeTurnBehavior: steer ? "steer" : "interrupt",
+  } as any);
+  return { queued: result?.deliveryStatus === "queued" };
+}
+
+const done = async (work: Promise<unknown>) => {
+  await work;
+  return {};
+};
+
+const agentActions = {
+  archiveAgent: ({ agentId }: { agentId: string }) => done(requireClient().archiveAgent(agentId)),
+  // There is no unarchive request: refreshing an archived agent clears archivedAt (as the official app does).
+  // Refresh also interrupts a running agent, so only refresh one that is still archived.
+  unarchiveAgent: async ({ agentId }: { agentId: string }) => {
+    const c = requireClient();
+    const current: any = await c.fetchAgent(agentId);
+    if (current?.agent?.archivedAt) await c.refreshAgent(agentId);
+    return {};
+  },
+  deleteAgent: ({ agentId }: { agentId: string }) => done(requireClient().deleteAgent(agentId)),
+  renameAgent: ({ agentId, name }: { agentId: string; name: string }) => done(requireClient().updateAgent(agentId, { name })),
+  // The Paseo title shown in lists is the workspace's; the official app renames it this way.
+  renameWorkspace: ({ workspaceId, title }: { workspaceId: string; title: string }) =>
+    done(requireClient().setWorkspaceTitle(workspaceId, title)),
+  // Labels merge as a patch on the daemon; there is no way to remove one over the wire.
+  addLabels: ({ agentId, labels }: { agentId: string; labels: Record<string, string> }) =>
+    done(requireClient().updateAgent(agentId, { labels })),
+  setPinned: ({ workspaceId, pinned }: { workspaceId: string; pinned: boolean }) =>
+    done(requireClient().setWorkspacePinned(workspaceId, pinned)),
+  markRead: ({ agentId }: { agentId: string }) => done(requireClient().clearAgentAttention(agentId)),
+  markUnread: ({ workspaceId }: { workspaceId: string }) => done(requireClient().markWorkspaceUnread(workspaceId)),
+  setMode: ({ agentId, id }: { agentId: string; id: string }) => done(requireClient().setAgentMode(agentId, id)),
+  setModel: ({ agentId, id }: { agentId: string; id: string }) => done(requireClient().setAgentModel(agentId, id)),
+  setThinking: ({ agentId, id }: { agentId: string; id: string }) => done(requireClient().setAgentThinkingOption(agentId, id)),
+};
+
+// ---------------------------------------------------------------- images
+
+/**
+ * A host file as the official app reads Markdown images: the daemon's read-only binary file read
+ * (`readFile`, what its file explorer uses), capped at `maxBytes`. Only images come back.
+ */
+async function readImage({ cwd, path, maxBytes }: { cwd: string; path: string; maxBytes: number }) {
+  const file = await requireClient().readFile(cwd, path, undefined, maxBytes);
+  if (file.kind !== "image") throw new Error("不是图片");
+  return { mime: file.mime, size: file.size, base64: native.base64(file.bytes) };
+}
+
+/** An oversized file's size, from its directory's listing (the read itself only says it's too large). */
+async function fileSize({ cwd, path }: { cwd: string; path: string }) {
+  const slash = path.lastIndexOf("/");
+  const directory = await requireClient().listDirectory(cwd, slash > 0 ? path.slice(0, slash) : slash === 0 ? "/" : ".");
+  const name = path.slice(slash + 1);
+  const entry = directory.entries.find((e: any) => e.name === name);
+  return { size: typeof entry?.size === "number" ? entry.size : null };
+}
+
+async function ping() {
+  const pong = await requireClient().ping();
+  return { rttMs: Math.round(pong.rttMs) };
+}
+
+// ---------------------------------------------------------------- new conversation
+
+/** Projects to start in, plus the daemon's launch profiles (适用场景 lives in `notes`). */
+async function launchOptions() {
+  const c = requireClient();
+  const [projects, config]: any[] = await Promise.all([
+    c.listProjects(),
+    c.getDaemonConfig().catch(() => null),
+  ]);
+  return {
+    projects: projects.projects.map((p: any) => ({
+      id: p.projectId,
+      key: p.projectKey ?? null,
+      name: p.projectDisplayName,
+      path: p.projectRootPath,
+      kind: p.projectKind,
+    })),
+    profiles: (config?.config?.agentProfiles ?? []).map((p: any) => ({
+      id: p.id,
+      name: p.name,
+      provider: p.provider,
+      model: p.model ?? null,
+      modeId: p.modeId ?? null,
+      thinkingOptionId: p.thinkingOptionId ?? null,
+      notes: p.notes ?? null,
+    })),
+  };
+}
+
+/** Providers with their models, modes and thinking options, as resolved for a directory. */
+async function providers({ cwd }: { cwd?: string }) {
+  const snapshot: any = await requireClient().getProvidersSnapshot(cwd ? { cwd } : {});
+  return {
+    providers: (snapshot.entries ?? []).map((e: any) => ({
+      id: e.provider,
+      label: e.label ?? e.provider,
+      status: e.status,
+      enabled: e.enabled !== false,
+      defaultModeId: e.defaultModeId ?? null,
+      modes: (e.modes ?? []).map((m: any) => ({ id: m.id, label: m.label })),
+      models: (e.models ?? []).map((m: any) => ({
+        id: m.id,
+        label: m.label,
+        isDefault: m.isDefault === true,
+        defaultThinkingOptionId: m.defaultThinkingOptionId ?? null,
+        thinkingOptions: (m.thinkingOptions ?? []).map((t: any) => ({ id: t.id, label: t.label })),
+      })),
+    })),
+  };
+}
+
+/** Same request the official app makes: a workspace on the project directory plus its first agent. */
+async function createConversation(args: {
+  projectId: string;
+  path: string;
+  provider: string;
+  model?: string;
+  modeId?: string;
+  thinkingOptionId?: string;
+  prompt: string;
+}) {
+  const key = crypto.randomUUID();
+  const result: any = await requireClient().createWorkspace({
+    idempotencyKey: key,
+    source: { kind: "directory", path: args.path, projectId: args.projectId },
+    firstAgentContext: { prompt: args.prompt, attachments: [] },
+    agent: {
+      config: {
+        provider: args.provider,
+        cwd: args.path,
+        ...(args.model ? { model: args.model } : {}),
+        ...(args.modeId ? { modeId: args.modeId } : {}),
+        ...(args.thinkingOptionId ? { thinkingOptionId: args.thinkingOptionId } : {}),
+      },
+      initialPrompt: args.prompt,
+      clientMessageId: `${key}:initial-message`,
+    },
+  } as any);
+  if (result.error) throw new Error(result.error);
+  if (!result.agent?.id) throw new Error("守护进程没有返回新会话");
+  return { agentId: result.agent.id };
+}
+
+async function cancelAgent({ agentId }: { agentId: string }) {
+  await requireClient().cancelAgent(agentId);
+  return {};
+}
+
+// Response shapes follow the official app: agent-stream/view.tsx (actions: `selectedActionId`, deny
+// message "Denied by user") and components/question-form-card.tsx (`updatedInput: {...input, answers}`;
+// skipping denies with "Dismissed by user", or submits empty answers when every question allows it).
+async function respondToPermission(args: {
+  agentId: string;
+  requestId: string;
+  behavior: "allow" | "deny";
+  actionId?: string;
+  message?: string;
+  answers?: Record<string, string>;
+  forSession?: boolean;
+}) {
+  const request = pendingRequests.get(args.agentId)?.get(args.requestId);
+  let response: Record<string, unknown>;
+  if (args.behavior === "deny") {
+    response = {
+      behavior: "deny",
+      ...(args.actionId ? { selectedActionId: args.actionId } : {}),
+      message: args.message ?? "Denied by user",
+    };
+  } else {
+    response = { behavior: "allow", ...(args.actionId ? { selectedActionId: args.actionId } : {}) };
+    if (args.answers) response.updatedInput = { ...(request?.input ?? {}), answers: args.answers };
+    if (args.forSession) {
+      // The provider's own allow rules (Claude's "always allow" suggestions), kept for this session only.
+      const rules = sessionRules(request);
+      if (rules.length === 0) throw new Error("这个请求不支持“本次会话允许”，请重新加载后再试");
+      response.updatedPermissions = rules.map((suggestion) => ({ ...suggestion, destination: "session" }));
+    }
+  }
+  // As the official app: wait for the daemon to resolve it, so a dropped send or a rejection surfaces.
+  await requireClient().respondToPermissionAndWait(args.agentId, args.requestId, response as any, 15000);
+  pendingRequests.get(args.agentId)?.delete(args.requestId);
+  return {};
+}
+
+const methods: Record<string, (args: any) => Promise<unknown>> = {
+  connect,
+  attempt,
+  adopt,
+  dropAttempt: async (args: { slot: string }) => dropAttempt(args),
+  probe,
+  disconnect,
+  listAgents,
+  openTimeline,
+  loadOlder,
+  closeTimeline,
+  listPins,
+  listArchived,
+  sendMessage,
+  cancelAgent,
+  respondToPermission,
+  ping,
+  readImage,
+  fileSize,
+  launchOptions,
+  providers,
+  createConversation,
+  ...agentActions,
+};
+
+(globalThis as any).__paseo = {
+  call(id: number, method: string, argsJson: string) {
+    const fn = methods[method];
+    Promise.resolve()
+      .then(() => {
+        if (!fn) throw new Error(`unknown method ${method}`);
+        return fn(JSON.parse(argsJson || "{}"));
+      })
+      .then(
+        (value) => native.reply(id, null, JSON.stringify(value ?? {})),
+        (error) => native.reply(id, error instanceof Error ? error.message : String(error), ""),
+      );
+  },
+};

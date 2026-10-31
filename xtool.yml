@@ -1,0 +1,4 @@
+version: 1
+bundleID: page.juns.paseo
+product: PaseoMobile
+infoPath: Info.plist

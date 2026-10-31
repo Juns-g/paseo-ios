@@ -1,0 +1,15 @@
+{
+  "name": "paseo-ios-bridge",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@getpaseo/client": "0.14.0-beta.2",
+    "@getpaseo/protocol": "0.14.0-beta.2"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

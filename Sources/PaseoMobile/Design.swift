@@ -1,0 +1,235 @@
+import PaseoCore
+import SwiftUI
+import UIKit
+
+/// `@AppStorage` keys for on-device preferences (设置).
+enum Pref {
+    static let theme = "pref.theme"
+    static let conversationFontSize = "pref.conversationFontSize"
+    static let expandWorkByDefault = "pref.expandWorkByDefault"
+    static let compactList = "pref.compactList"
+    static let listGrouping = "pref.listGrouping"
+    static let listSort = "pref.listSort"
+    /// Before the queue: true steered, false interrupted. Read once by `migrate()`.
+    static let steerWhileRunning = "pref.steerWhileRunning"
+    /// `SendBehavior`: steer (default), interrupt or queue while a turn runs.
+    static let sendBehavior = "pref.sendBehavior"
+    static let autoReconnect = "pref.autoReconnect"
+    static let haptics = "pref.haptics"
+    /// The list's host filter: a host id, or empty for every enabled host.
+    static let listHost = "pref.listHost"
+
+    /// Carries the old steer toggle over to the send-behaviour choice.
+    static func migrate(_ defaults: UserDefaults = .standard) {
+        guard defaults.object(forKey: sendBehavior) == nil, let steer = defaults.object(forKey: steerWhileRunning) as? Bool else { return }
+        defaults.set((steer ? SendBehavior.steer : .interrupt).rawValue, forKey: sendBehavior)
+    }
+}
+
+extension SendBehavior {
+    var title: String {
+        switch self {
+        case .steer: "引导当前回合"
+        case .interrupt: "中断并发送"
+        case .queue: "排队发送"
+        }
+    }
+
+    /// The composer's placeholder while a turn runs.
+    var runningPlaceholder: String {
+        switch self {
+        case .steer: "补充说明，引导当前回合"
+        case .interrupt: "发送将中断当前回合"
+        case .queue: "排队，当前回合结束后发送"
+        }
+    }
+}
+
+enum ThemeChoice: String, CaseIterable, Identifiable {
+    case system, light, dark
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色"
+        case .dark: "深色"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
+extension ListOptions.Grouping: Identifiable {
+    public var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .live: "进行中 / 已完成"
+        case .project: "按项目"
+        case .status: "按状态"
+        case .none: "不分组"
+        }
+    }
+}
+
+extension ListOptions.Sort: Identifiable {
+    public var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .activity: "最近活动"
+        case .created: "创建时间"
+        case .name: "名称"
+        case .status: "状态"
+        }
+    }
+}
+
+extension ListOptions.Filter: Identifiable {
+    public var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .all: "全部会话"
+        case .running: "运行中"
+        case .needsInput: "需要处理"
+        case .unread: "未读"
+        case .archived: "已归档"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .all: "tray.full"
+        case .running: "bolt.horizontal"
+        case .needsInput: "hand.raised"
+        case .unread: "circle.fill"
+        case .archived: "archivebox"
+        }
+    }
+}
+
+enum Haptics {
+    enum Kind { case light, success, warning }
+
+    @MainActor
+    static func play(_ kind: Kind) {
+        guard UserDefaults.standard.object(forKey: Pref.haptics) as? Bool ?? true else { return }
+        switch kind {
+        case .light: UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        case .success: UINotificationFeedbackGenerator().notificationOccurred(.success)
+        case .warning: UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        }
+    }
+}
+
+/// Navigation and app-level sheets, so any screen (and DEBUG launch arguments) can drive them.
+@Observable @MainActor
+final class Router {
+    struct NewConversation: Identifiable {
+        let id = UUID()
+        /// Preselects this host and project (an `AgentSummary.projectKey` on that host).
+        var hostID: UUID?
+        var projectKey: String?
+    }
+
+    /// Conversations carry their host, so opening one never reaches another Mac's daemon. The phone
+    /// pushes it; the iPad split view shows its last entry as the detail, so a resize keeps it open.
+    var path: [AgentRef] = []
+    var showsSettings = false
+    var newConversation: NewConversation?
+    /// The iPad sidebar's visibility (it can be hidden with the sidebar button).
+    var columnVisibility = NavigationSplitViewVisibility.automatic
+    /// ⌘F: bumped to focus the list's search field.
+    var searchRequests = 0
+
+    func open(_ ref: AgentRef) {
+        path = [ref]
+    }
+
+    /// A sub-agent from its parent's conversation: on the phone it goes on top (back returns to the
+    /// parent); on the iPad it becomes the detail.
+    func push(_ ref: AgentRef) {
+        if path.last != ref { path.append(ref) }
+    }
+
+    /// From a sub-agent to its parent: back, when the parent is just under it, else open the parent.
+    func back(to parent: AgentRef) {
+        if path.count >= 2, path[path.count - 2] == parent {
+            path.removeLast()
+        } else {
+            path = [parent]
+        }
+    }
+
+    /// The conversation shown as the iPad split view's detail (and the sidebar's selected row).
+    var selection: AgentRef? {
+        get { path.last }
+        set { path = newValue.map { [$0] } ?? [] }
+    }
+
+    func focusSearch() {
+        // Brings the sidebar out if it's hidden (or an overlay in portrait); see `SplitRoot`.
+        columnVisibility = .all
+        searchRequests += 1
+    }
+}
+
+/// Small capsule tags for agent labels.
+struct LabelChips: View {
+    let labels: [String]
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(labels, id: \.self) { label in
+                Text(label)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(.quaternary.opacity(0.6), in: .capsule)
+            }
+        }
+        .lineLimit(1)
+    }
+}
+
+extension View {
+    /// Presents an action's error message as an alert.
+    func failureAlert(_ message: Binding<String?>) -> some View {
+        alert("操作失败", isPresented: Binding(get: { message.wrappedValue != nil }, set: { if !$0 { message.wrappedValue = nil } })) {
+            Button("好") {}
+        } message: {
+            Text(message.wrappedValue ?? "")
+        }
+    }
+}
+
+extension EnvironmentValues {
+    /// Inside the iPad's sidebar + detail layout (regular width), where sheets are centred cards.
+    @Entry var isSplitLayout = false
+}
+
+extension View {
+    /// The conversation's readable column on a wide iPad (centred, at most `ReadableColumn.maxWidth`),
+    /// the full width elsewhere. Used by the composer panel and the loading skeleton; the UIKit
+    /// transcript computes the same frame with `ReadableColumn.frame(in:leading:trailing:)` from the
+    /// same safe area, so all three share one centre line.
+    func readableColumn() -> some View {
+        frame(maxWidth: ReadableColumn.maxWidth).frame(maxWidth: .infinity)
+    }
+}
+
+/// What a failure alert says, or nil for a write the read-only (DEBUG automation) session refused:
+/// that one is skipped silently and only logged, as opening a conversation already skips its read mark.
+func failureText(_ error: Error) -> String? {
+    BridgeError.isReadOnly(error) ? nil : error.localizedDescription
+}

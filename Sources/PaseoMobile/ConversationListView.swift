@@ -1,0 +1,392 @@
+// Adapted from monocode/mobile/src/features/sessions/{LiveSessions,FinishedSessions,SessionsPage,SessionFilterMenu}.tsx
+// (MIT, Copyright (c) 2026 Nick).
+import PaseoCore
+import SwiftUI
+
+struct ConversationListView: View {
+    /// The iPad sidebar's selection (the detail column follows it); nil on the phone, which pushes.
+    var selection: Binding<AgentRef?>? = nil
+    @Environment(AppStore.self) private var store
+    @Environment(Router.self) private var router
+    @Environment(AgentActions.self) private var actions
+    @AppStorage(Pref.listGrouping) private var grouping = ListOptions.Grouping.live
+    @AppStorage(Pref.listSort) private var sort = ListOptions.Sort.activity
+    @AppStorage(Pref.compactList) private var compact = false
+    @State private var filter = ListOptions.Filter.all
+    /// Only this provider's conversations (a Paseo provider id), as Monocode's per-agent filter.
+    @State private var providerFilter: String?
+    @State private var query = ""
+    @State private var showsAllPinned = false
+    /// The conversation whose "更多" swipe action is showing its options.
+    @State private var moreFor: AgentSummary?
+    /// Row order frozen while a row's dialog is open, so live activity can't move the row
+    /// out from under its popover (running agents re-sort as they work).
+    @State private var held: [ListSection]?
+    /// Only one host's conversations (the official sidebar's host filter); empty for all hosts.
+    @AppStorage(Pref.listHost) private var hostFilterID = ""
+    @FocusState private var searchFocused: Bool
+
+    var body: some View {
+        let sections = sections
+        let badges = rowBadges
+        let family = store.subAgents
+        let holder = selectionHolder(in: sections, family: family)
+        TimelineView(.everyMinute) { context in
+            list(highlighting: holder) {
+                ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
+                    Section {
+                        if !store.collapsedSections.contains(section.id) {
+                            ForEach(visibleAgents(in: section), id: \.key) { agent in
+                                row(agent, context: AgentRowContext(
+                                    now: context.date,
+                                    showsPin: section.kind != .pinned && store.isPinned(agent),
+                                    showsProject: showsProject(in: section),
+                                    hostBadge: agent.hostID.flatMap { badges[$0] },
+                                    subAgents: family.rollup(of: agent),
+                                    parentTitle: family.parent(of: agent)?.displayTitle), holdsSelection: agent.ref == holder)
+                            }
+                            if section.kind == .pinned && section.agents.count > Self.pinnedPreview {
+                                Button(showsAllPinned ? "收起" : "显示全部 \(section.agents.count) 个") {
+                                    withAnimation(.snappy) { showsAllPinned.toggle() }
+                                }
+                                .font(.subheadline)
+                                // Breathing room above (it follows a row) and little below (the next
+                                // section's header already adds its own).
+                                .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 4, trailing: 16))
+                                .listRowSeparator(.hidden, edges: .bottom)
+                            }
+                        }
+                    } header: {
+                        if let title = ListArrangement.headerTitle(at: index, in: sections) {
+                            header(section, title: title)
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain)
+        }
+        .overlay { emptyState(isEmpty: sections.isEmpty) }
+        .animation(.snappy, value: store.collapsedSections)
+        .onChange(of: moreFor?.key) { _, key in held = key == nil ? nil : arrangedSections }
+        // Its conversation left (archived elsewhere, its host turned off): close the dialog, unfreeze.
+        .onChange(of: moreForIsGone) { _, gone in if gone { moreFor = nil } }
+        .refreshable { await store.refresh() }
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "搜索标题、项目或标签")
+        .searchFocused($searchFocused)
+        .onChange(of: router.searchRequests) { searchFocused = true }
+        .safeAreaInset(edge: .top, spacing: 0) { ConnectionBanner() }
+        // No subtitle under the large title (it sat on top of it); a host filter names the host instead.
+        .navigationTitle(title)
+        .toolbarTitleMenu { hostMenu }
+        .toolbar { toolbar }
+        .task(id: filter) {
+            if filter == .archived { await store.loadArchived() }
+        }
+        #if DEBUG
+        .task(id: store.activeSession?.agentsAreLive) { await presentFromLaunchArguments() }
+        #endif
+    }
+
+    #if DEBUG
+    /// Read-only screenshots of the row dialogs: `-PaseoMore first|<id>`, `-PaseoLabel first|<id>`,
+    /// `-PaseoRename first|<id>` (with `-PaseoOpen list`, so the session can't change anything).
+    private func presentFromLaunchArguments() async {
+        guard store.activeSession?.agentsAreLive == true else { return }
+        try? await Task.sleep(for: .seconds(1.5))
+        let defaults = UserDefaults.standard
+        let first = sections.first.flatMap { visibleAgents(in: $0).first }
+        func agent(_ key: String) -> AgentSummary? {
+            guard let value = defaults.string(forKey: key) else { return nil }
+            return value == "first" ? first : store.ref(forAgentId: value).flatMap(store.agent)
+        }
+        if let agent = agent("PaseoMore") { moreFor = agent }
+        if let agent = agent("PaseoLabel") { actions.labeling = agent }
+        if let agent = agent("PaseoRename") { actions.renaming = agent }
+    }
+    #endif
+
+    /// The row standing for the open conversation when that conversation isn't a row itself: a
+    /// sub-agent folded under its parent highlights the parent, so the sidebar shows where you are.
+    private func selectionHolder(in sections: [ListSection], family: SubAgentFamily) -> AgentRef? {
+        guard let ref = selection?.wrappedValue, let agent = store.agent(ref) else { return nil }
+        let rows = Set(sections.flatMap { visibleAgents(in: $0).map(\.key) })
+        guard !rows.contains(agent.key), let parent = family.parent(of: agent), rows.contains(parent.key) else { return nil }
+        return parent.ref
+    }
+
+    /// With a selection the rows select (and highlight) instead of pushing.
+    @ViewBuilder private func list(highlighting holder: AgentRef?, @ViewBuilder _ content: () -> some View) -> some View {
+        if let selection {
+            List(selection: Binding(get: { holder ?? selection.wrappedValue }, set: { selection.wrappedValue = $0 }), content: content)
+        } else {
+            List(content: content)
+        }
+    }
+
+    /// Pinned shows its first few until expanded, so it never pushes the rest off screen.
+    private static let pinnedPreview = 5
+
+    private var sections: [ListSection] {
+        let sections = arrangedSections
+        return held.map { ListArrangement.holding(sections, in: $0) } ?? sections
+    }
+
+    /// Every enabled host's conversations in one list (or the filtered host's).
+    private var arrangedSections: [ListSection] {
+        let hidden = store.hiddenKeys
+        let options = ListOptions(grouping: grouping, sort: sort, filter: filter, query: query,
+                                  provider: providerFilter, host: hostFilter, hiddenAgents: hidden.agents, hiddenProjects: hidden.projects,
+                                  hostNames: hostFilter == nil ? store.hostNames : [:])
+        let source = filter == .archived ? store.archivedAgents ?? [] : store.allAgents
+        return ListArrangement.sections(source, pinnedAt: store.pinKeys, options: options)
+    }
+
+    /// The filtered host, while it is still enabled.
+    private var hostFilter: UUID? {
+        UUID(uuidString: hostFilterID).flatMap { id in store.enabledHosts.contains { $0.id == id } ? id : nil }
+    }
+
+    /// Rows say which host they're on when more than one is shown (computed once per list body).
+    private var rowBadges: [UUID: String] {
+        store.showsHostBadges && hostFilter == nil ? store.hostBadges : [:]
+    }
+
+    private var moreForIsGone: Bool {
+        guard let moreFor else { return false }
+        return moreFor.ref.flatMap(store.agent) == nil
+    }
+
+    private var title: String {
+        let base = filter == .all ? "会话" : filter.title
+        guard let hostFilter, let name = store.hostNames[hostFilter] else { return base }
+        return filter == .all ? name : "\(name) · \(base)"
+    }
+
+    /// The providers the list has conversations from, plus the one being filtered on.
+    private var providers: [String] {
+        var ids = Set(store.allAgents.map(\.provider))
+        if let providerFilter { ids.insert(providerFilter) }
+        return ids.sorted { ProviderArt.displayName(for: $0).localizedStandardCompare(ProviderArt.displayName(for: $1)) == .orderedAscending }
+    }
+
+    private var isFiltering: Bool { filter != .all || providerFilter != nil || hostFilter != nil }
+
+    private func visibleAgents(in section: ListSection) -> ArraySlice<AgentSummary> {
+        section.kind == .pinned && !showsAllPinned ? section.agents.prefix(Self.pinnedPreview) : section.agents[...]
+    }
+
+    private func showsProject(in section: ListSection) -> Bool {
+        if case .project = section.kind { false } else { true }
+    }
+
+    // MARK: Rows
+
+    private func row(_ agent: AgentSummary, context: AgentRowContext, holdsSelection: Bool = false) -> some View {
+        NavigationLink(value: agent.ref) {
+            if compact {
+                CompactAgentRow(agent: agent, context: context)
+            } else {
+                AgentRow(agent: agent, context: context)
+            }
+        }
+        .navigationLinkIndicatorVisibility(.hidden)
+        // Highlighted for a folded sub-agent that is open: the list sees no change when it's tapped,
+        // so the tap opens the parent itself.
+        .simultaneousGesture(TapGesture().onEnded { selection?.wrappedValue = agent.ref }, including: holdsSelection ? .all : .subviews)
+        // Expanded rows use Mail's proportions; compact rows keep the system's.
+        .listRowInsets(compact ? nil : RowMetrics.insets)
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            if !agent.isArchived {
+                if agent.isUnread || store.canMarkUnread(agent) {
+                    Button(agent.isUnread ? "已读" : "未读", systemImage: agent.isUnread ? "envelope.open.fill" : "envelope.badge.fill") {
+                        actions.toggleRead(agent)
+                    }
+                    .tint(.indigo)
+                }
+                if store.canPin(agent), agent.workspaceId != nil {
+                    let pinned = store.isPinned(agent)
+                    Button(pinned ? "取消置顶" : "置顶", systemImage: pinned ? "pin.slash.fill" : "pin.fill") {
+                        actions.togglePinned(agent)
+                    }
+                    .tint(Color.accentColor)
+                }
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            if agent.isArchived {
+                Button("取消归档", systemImage: "tray.and.arrow.up.fill") { actions.unarchive(agent) }
+                    .tint(.purple)
+            } else {
+                Button("归档", systemImage: "archivebox.fill", role: .destructive) { actions.archive(agent) }
+                    .tint(.purple)
+            }
+            Button("更多", systemImage: "ellipsis.circle.fill") { moreFor = agent }
+                .tint(.gray)
+        }
+        .contextMenu { AgentMenuItems(agent: agent) }
+        // Attached to the row, so it pops from the row rather than floating mid-screen.
+        .confirmationDialog(agent.displayTitle, isPresented: Binding(get: { moreFor?.key == agent.key }, set: { if !$0 { moreFor = nil } }),
+                            titleVisibility: .visible) {
+            Button("重命名") { actions.renaming = agent }
+            Button("添加标签") { actions.labeling = agent }
+            Button("复制 ID") { actions.copyID(agent) }
+            Button("在此设备隐藏") { actions.hide(agent) }
+            Button("删除…", role: .destructive) { actions.deleting = agent }
+        }
+    }
+
+    // MARK: Section headers
+
+    private func header(_ section: ListSection, title: String) -> some View {
+        let collapsed = store.collapsedSections.contains(section.id)
+        return Button {
+            store.setCollapsed(!collapsed, section: section.id)
+        } label: {
+            HStack(spacing: 6) {
+                if section.kind == .pinned {
+                    Image(systemName: "pin.fill").font(.footnote).foregroundStyle(Color.accentColor)
+                }
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                if collapsed {
+                    Text("\(section.agents.count)")
+                        .font(.subheadline)
+                        .foregroundStyle(.tertiary)
+                        .monospacedDigit()
+                }
+                Spacer()
+                Image(systemName: "chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(collapsed ? -90 : 0))
+            }
+            .padding(.top, 2)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            // Project sections are per host; the raw key and host come from their members.
+            if case .project = section.kind, let first = section.agents.first, let host = first.hostID {
+                Button("在此项目新建对话", systemImage: "square.and.pencil") {
+                    router.newConversation = .init(hostID: host, projectKey: first.projectKey)
+                }
+                Button("在此设备隐藏此项目", systemImage: "eye.slash") {
+                    store.setHidden(true, projectKey: first.projectKey, name: first.projectName, on: host)
+                    Haptics.play(.light)
+                }
+            }
+        }
+    }
+
+    // MARK: Empty states
+
+    @ViewBuilder private func emptyState(isEmpty: Bool) -> some View {
+        if isEmpty {
+            if filter == .archived && store.archivedAgents == nil {
+                ProgressView()
+            } else if !query.isEmpty {
+                ContentUnavailableView.search(text: query)
+            } else if filter != .all {
+                ContentUnavailableView("没有\(filter.title)的会话", systemImage: filter.systemImage)
+            } else if let providerFilter {
+                ContentUnavailableView("没有 \(ProviderArt.displayName(for: providerFilter)) 的会话", systemImage: "line.3.horizontal.decrease")
+            } else if store.enabledSessions.contains(where: { $0.connection == .connected }) {
+                ContentUnavailableView {
+                    Label("还没有会话", systemImage: "bubble.left.and.bubble.right")
+                } description: {
+                    Text("新建一个对话，让智能体开始工作。")
+                } actions: {
+                    Button("新建对话") { router.newConversation = .init() }
+                        .buttonStyle(.glassProminent)
+                }
+            }
+        }
+    }
+
+    // MARK: Toolbar
+
+    /// The title menu: with one host, switch between hosts; with several enabled, show all of
+    /// them together or just one (the official sidebar's host filter).
+    @ViewBuilder private var hostMenu: some View {
+        if store.enabledHosts.count > 1 {
+            hostPicker
+        } else {
+            // One host shown: picking another switches to it (the first disconnects, keeping its cache).
+            ForEach(store.hosts) { host in
+                Button {
+                    store.switchTo(host.id)
+                } label: {
+                    if host.isEnabled { Label(host.name, systemImage: "checkmark") } else { Text(host.name) }
+                }
+            }
+            if store.hosts.count > 1 {
+                Button("同时显示全部主机", systemImage: "square.stack.3d.up") { store.enableAll() }
+            }
+        }
+        Divider()
+        Button("管理主机…", systemImage: "server.rack") { router.showsSettings = true }
+    }
+
+    private var hostPicker: some View {
+        Picker("主机", selection: $hostFilterID) {
+            Label("全部主机", systemImage: "square.stack.3d.up").tag("")
+            ForEach(store.enabledHosts) { host in
+                Label(host.name, systemImage: hostSymbol(store.sessions[host.id]?.connection)).tag(host.id.uuidString)
+            }
+        }
+        .pickerStyle(.inline)
+    }
+
+    private func hostSymbol(_ connection: AppStore.Connection?) -> String {
+        switch connection {
+        case .connected: "desktopcomputer"
+        case .disconnected: "exclamationmark.triangle"
+        default: "ellipsis.circle"
+        }
+    }
+
+    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Menu {
+                Picker("筛选", selection: $filter) {
+                    ForEach(ListOptions.Filter.allCases) { Label($0.title, systemImage: $0.systemImage).tag($0) }
+                }
+                .pickerStyle(.inline)
+                if store.enabledHosts.count > 1 || hostFilter != nil {
+                    hostPicker
+                }
+                // Monocode's "any agent" picker, shown once there is more than one to pick from.
+                if providers.count > 1 || providerFilter != nil {
+                    Picker("智能体", selection: $providerFilter) {
+                        Label("全部智能体", systemImage: "person.2").tag(String?.none)
+                        ForEach(providers, id: \.self) { Text(ProviderArt.displayName(for: $0)).tag(Optional($0)) }
+                    }
+                    .pickerStyle(.inline)
+                }
+                Section {
+                    Picker("分组", systemImage: "square.grid.2x2", selection: $grouping) {
+                        ForEach(ListOptions.Grouping.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.menu)
+                    Picker("排序", systemImage: "arrow.up.arrow.down", selection: $sort) {
+                        ForEach(ListOptions.Sort.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.menu)
+                    Toggle("紧凑列表", systemImage: "list.bullet", isOn: $compact)
+                }
+                Section {
+                    Button("设置", systemImage: "gearshape") { router.showsSettings = true }
+                }
+            } label: {
+                Label("更多", systemImage: isFiltering ? "line.3.horizontal.decrease" : "ellipsis")
+                    .foregroundStyle(isFiltering ? Color.accentColor : .primary)
+            }
+        }
+        ToolbarSpacer(.fixed, placement: .topBarTrailing)
+        ToolbarItem(placement: .topBarTrailing) {
+            Button("新建对话", systemImage: "square.and.pencil") { router.newConversation = .init(hostID: hostFilter) }
+                .buttonStyle(.glassProminent)
+        }
+    }
+}

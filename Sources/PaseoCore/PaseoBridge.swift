@@ -1,0 +1,288 @@
+import Foundation
+
+/// Async Swift API over the bundled Paseo SDK running in JavaScriptCore.
+/// Requests and events are JSON-decoded on the JS queue; `onEvent` receives
+/// typed, already-coalesced events there and decides where to hop.
+public final class PaseoBridge: @unchecked Sendable {
+    private let runtime = JSRuntime()
+    private var pending: [Int: CheckedContinuation<Data, Error>] = [:]
+    private var nextRequest = 1
+
+    public init(
+        onEvent: @escaping @Sendable (BridgeEvent) -> Void,
+        onLog: @escaping @Sendable (String, String) -> Void = { _, _ in }
+    ) {
+        runtime.onPost = { json in
+            do {
+                onEvent(try JSONDecoder().decode(BridgeEvent.self, from: Data(json.utf8)))
+            } catch {
+                onLog("error", "undecodable event: \(error)")
+            }
+        }
+        runtime.onReply = { [weak self] id, error, json in
+            guard let continuation = self?.pending.removeValue(forKey: id) else { return }
+            if let error {
+                continuation.resume(throwing: BridgeError.remote(error))
+            } else {
+                continuation.resume(returning: Data(json.utf8))
+            }
+        }
+        runtime.onLog = onLog
+    }
+
+    /// Creates the JS context and evaluates the bundle.
+    public func start() async throws {
+        guard let url = Bundle.module.url(forResource: "paseo-bridge", withExtension: "js") else {
+            throw BridgeError.runtime("paseo-bridge.js missing from bundle")
+        }
+        let script = try String(contentsOf: url, encoding: .utf8)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            runtime.queue.async {
+                continuation.resume(with: Result { try self.runtime.load(script: script) })
+            }
+        }
+    }
+
+    /// Tears down sockets and the context. Pending requests fail.
+    public func shutdown() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            runtime.queue.async {
+                self.runtime.shutdown()
+                for continuation in self.pending.values {
+                    continuation.resume(throwing: BridgeError.runtime("已关闭"))
+                }
+                self.pending.removeAll()
+                continuation.resume()
+            }
+        }
+    }
+
+    // MARK: - Calls
+
+    /// `reconnect` lets the SDK reconnect on its own after a dropped socket.
+    public func connect(target: String, clientId: String, appVersion: String, reconnect: Bool = true) async throws -> ServerInfo {
+        try await request("connect", ConnectArgs(target: target, clientId: clientId, appVersion: appVersion, reconnect: reconnect))
+    }
+
+    /// An image file on the host (read-only). Throws "File is too large to display" past `maxBytes`.
+    public func readImage(cwd: String, path: String, maxBytes: Int) async throws -> Data {
+        let reply: ImageReply = try await request("readImage", ImageArgs(cwd: cwd, path: path, maxBytes: maxBytes))
+        guard let data = Data(base64Encoded: reply.base64) else { throw BridgeError.runtime("图片数据无效") }
+        return data
+    }
+
+    /// A file's size from its directory listing (read-only), or nil.
+    public func fileSize(cwd: String, path: String) async throws -> Int? {
+        let reply: SizeReply = try await request("fileSize", ["cwd": cwd, "path": path])
+        return reply.size
+    }
+
+    /// Connects one route (`slot`) without making it the active connection; routes race this way.
+    /// Returns its daemon's info and connect time.
+    public func attempt(slot: String, target: String, clientId: String, appVersion: String, reconnect: Bool = true) async throws -> ServerInfo {
+        try await request("attempt", AttemptArgs(slot: slot, target: target, clientId: clientId, appVersion: appVersion, reconnect: reconnect))
+    }
+
+    /// Makes a connected attempt the active connection and drops every other attempt.
+    public func adopt(slot: String) async throws -> ServerInfo {
+        try await request("adopt", ["slot": slot])
+    }
+
+    public func dropAttempt(slot: String) async {
+        _ = try? await raw("dropAttempt", ["slot": slot])
+    }
+
+    /// Connects once to learn which daemon `target` reaches, then closes.
+    public func probe(target: String, clientId: String, appVersion: String) async throws -> ServerInfo {
+        try await request("probe", ConnectArgs(target: target, clientId: clientId, appVersion: appVersion, reconnect: false))
+    }
+
+    public func disconnect() async throws {
+        try await perform("disconnect", [String: String]())
+    }
+
+    /// Fetches the agent directory and keeps it live. The list itself arrives as an
+    /// `.agents(reset: true, …)` event, ordered with later updates. Returns the count.
+    @discardableResult
+    public func listAgents() async throws -> Int {
+        let reply: CountReply = try await request("listAgents", [String: String]())
+        return reply.count
+    }
+
+    /// Loads the timeline tail and subscribes. Rows arrive as a `.timeline(reset: true, …)`
+    /// event followed by live batches. Returns the tail row count.
+    @discardableResult
+    public func openTimeline(agentId: String) async throws -> Int {
+        let reply: CountReply = try await request("openTimeline", ["agentId": agentId])
+        return reply.count
+    }
+
+    public func loadOlder(agentId: String) async throws -> OlderPage {
+        try await request("loadOlder", ["agentId": agentId])
+    }
+
+    public func closeTimeline(agentId: String) async throws {
+        try await perform("closeTimeline", ["agentId": agentId])
+    }
+
+    /// Keeps the workspace pin set live; pins arrive as `.pins` events. Returns the pinned count.
+    @discardableResult
+    public func listPins() async throws -> Int {
+        let reply: CountReply = try await request("listPins", [String: String]())
+        return reply.count
+    }
+
+    public func listArchived() async throws -> [AgentSummary] {
+        let reply: AgentsReply = try await request("listArchived", [String: String]())
+        return reply.agents
+    }
+
+    /// `steer` adds the message to a running turn instead of interrupting it. The daemon keeps one
+    /// receipt per `messageId`, so sending the same message again never duplicates it.
+    public func sendMessage(agentId: String, text: String, steer: Bool, messageId: String) async throws {
+        try await perform("sendMessage", SendArgs(agentId: agentId, text: text, steer: steer, messageId: messageId))
+    }
+
+    public func archiveAgent(_ agentId: String) async throws {
+        try await perform("archiveAgent", ["agentId": agentId])
+    }
+
+    public func unarchiveAgent(_ agentId: String) async throws {
+        try await perform("unarchiveAgent", ["agentId": agentId])
+    }
+
+    public func deleteAgent(_ agentId: String) async throws {
+        try await perform("deleteAgent", ["agentId": agentId])
+    }
+
+    public func renameAgent(_ agentId: String, to name: String) async throws {
+        try await perform("renameAgent", ["agentId": agentId, "name": name])
+    }
+
+    public func renameWorkspace(_ workspaceId: String, to title: String) async throws {
+        try await perform("renameWorkspace", ["workspaceId": workspaceId, "title": title])
+    }
+
+    public func addLabels(_ labels: [String: String], to agentId: String) async throws {
+        try await perform("addLabels", LabelArgs(agentId: agentId, labels: labels))
+    }
+
+    public func setPinned(_ pinned: Bool, workspaceId: String) async throws {
+        try await perform("setPinned", PinArgs(workspaceId: workspaceId, pinned: pinned))
+    }
+
+    public func markRead(_ agentId: String) async throws {
+        try await perform("markRead", ["agentId": agentId])
+    }
+
+    public func markUnread(workspaceId: String) async throws {
+        try await perform("markUnread", ["workspaceId": workspaceId])
+    }
+
+    public enum AgentSetting: String, Sendable {
+        case mode = "setMode", model = "setModel", thinking = "setThinking"
+    }
+
+    public func set(_ setting: AgentSetting, to id: String, for agentId: String) async throws {
+        try await perform(setting.rawValue, ["agentId": agentId, "id": id])
+    }
+
+    /// Round trip to the daemon in milliseconds.
+    public func ping() async throws -> Int {
+        let reply: PingReply = try await request("ping", [String: String]())
+        return reply.rttMs
+    }
+
+    public func launchOptions() async throws -> LaunchOptions {
+        try await request("launchOptions", [String: String]())
+    }
+
+    public func providers(cwd: String?) async throws -> [ProviderInfo] {
+        var args: [String: String] = [:]
+        args["cwd"] = cwd
+        let reply: ProvidersReply = try await request("providers", args)
+        return reply.providers
+    }
+
+    /// Creates a workspace on the project directory with its first agent; returns the agent id.
+    public func createConversation(_ launch: LaunchRequest) async throws -> String {
+        let reply: CreatedReply = try await request("createConversation", launch)
+        return reply.agentId
+    }
+
+    public func cancelAgent(agentId: String) async throws {
+        try await perform("cancelAgent", ["agentId": agentId])
+    }
+
+    /// Answers a pending permission; the JS side shapes the daemon's `AgentPermissionResponse`.
+    public func respondToPermission(agentId: String, requestId: String, response: PermissionResponse) async throws {
+        try await perform("respondToPermission", RespondArgs(
+            agentId: agentId, requestId: requestId, behavior: response.behavior.rawValue, actionId: response.actionId,
+            message: response.message, answers: response.answers, forSession: response.forSession ? true : nil))
+    }
+
+    // MARK: - Plumbing
+
+    private struct CountReply: Decodable { var count: Int }
+    private struct AgentsReply: Decodable { var agents: [AgentSummary] }
+    private struct PingReply: Decodable { var rttMs: Int }
+    private struct ProvidersReply: Decodable { var providers: [ProviderInfo] }
+    private struct CreatedReply: Decodable { var agentId: String }
+    private struct ConnectArgs: Encodable { var target: String; var clientId: String; var appVersion: String; var reconnect: Bool }
+    private struct ImageArgs: Encodable { var cwd: String; var path: String; var maxBytes: Int }
+    private struct ImageReply: Decodable { var mime: String; var size: Int; var base64: String }
+    private struct SizeReply: Decodable { var size: Int? }
+    private struct AttemptArgs: Encodable { var slot: String; var target: String; var clientId: String; var appVersion: String; var reconnect: Bool }
+    private struct SendArgs: Encodable { var agentId: String; var text: String; var steer: Bool; var messageId: String }
+    private struct RespondArgs: Encodable {
+        var agentId: String
+        var requestId: String
+        var behavior: String
+        var actionId: String?
+        var message: String?
+        var answers: [String: String]?
+        var forSession: Bool?
+    }
+    private struct LabelArgs: Encodable { var agentId: String; var labels: [String: String] }
+    private struct PinArgs: Encodable { var workspaceId: String; var pinned: Bool }
+
+    private func perform(_ method: String, _ args: some Encodable) async throws {
+        _ = try await raw(method, args)
+    }
+
+    private func request<T: Decodable>(_ method: String, _ args: some Encodable) async throws -> T {
+        try JSONDecoder().decode(T.self, from: try await raw(method, args))
+    }
+
+    private func raw(_ method: String, _ args: some Encodable) async throws -> Data {
+        let json = String(decoding: try JSONEncoder().encode(args), as: UTF8.self)
+        return try await withCheckedThrowingContinuation { continuation in
+            runtime.queue.async {
+                let id = self.nextRequest
+                self.nextRequest += 1
+                self.pending[id] = continuation
+                self.runtime.call("call", on: "__paseo", [id, method, json])
+            }
+        }
+    }
+}
+
+/// What the user decided about a pending permission.
+public struct PermissionResponse: Sendable, Equatable {
+    public var behavior: PermissionAction.Behavior
+    public var actionId: String?
+    /// Sent with a denial; the daemon's default is "Denied by user".
+    public var message: String?
+    /// Question answers by question header, sent as `updatedInput.answers`.
+    public var answers: [String: String]?
+    /// Allow with the provider's suggested permission rules, scoped to this session.
+    public var forSession = false
+
+    public init(behavior: PermissionAction.Behavior, actionId: String? = nil, message: String? = nil, answers: [String: String]? = nil, forSession: Bool = false) {
+        self.behavior = behavior
+        self.actionId = actionId
+        self.message = message
+        self.answers = answers
+        self.forSession = forSession
+    }
+}

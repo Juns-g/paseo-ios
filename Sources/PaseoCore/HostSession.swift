@@ -1,0 +1,784 @@
+import Foundation
+
+/// One host's live state: its own JavaScriptCore bridge (one SDK client, as the official app's
+/// host runtime keeps one client per host), agent list, pins, cache, device-only lists and open
+/// timelines. Hosts connect independently, so a slow relay or an offline Mac never holds up the others.
+@Observable @MainActor
+public final class HostSession {
+    public typealias Connection = AppStore.Connection
+
+    public private(set) var host: HostConfig
+    public private(set) var connection: Connection = .idle
+    /// The agent list came from the daemon on this connection (not only from the disk cache), so
+    /// pending permissions are current and answerable.
+    public private(set) var agentsAreLive = false
+    public private(set) var server: ServerInfo?
+    /// Live, unarchived agents, stamped with this host's id.
+    public private(set) var agents: [String: AgentSummary] = [:]
+    /// workspaceId → pinnedAt (ms) for pinned workspaces.
+    public private(set) var pinnedAt: [String: Double] = [:]
+    /// Archived agents, fetched on demand; nil until loaded.
+    public private(set) var archived: [AgentSummary]?
+    public private(set) var coldStart: ColdStart?
+    public private(set) var latencyMs: Int?
+    public private(set) var local: LocalLists
+    /// The route the live connection uses (nil while not connected).
+    public private(set) var activeRouteID: UUID?
+    /// What the last attempt on each route found, for 设置 › 主机.
+    public private(set) var routeStatus: [UUID: RouteStatus] = [:]
+
+    public enum RouteStatus: Equatable, Sendable {
+        case connecting
+        /// Connected (or did, on the last try), in this many ms.
+        case reachable(connectMs: Int?)
+        case unreachable(String)
+    }
+
+    @ObservationIgnored private let context: Context
+    @ObservationIgnored private var bridgeReady: Task<PaseoBridge, Error>?
+    @ObservationIgnored private var bridgeStartedAt: ContinuousClock.Instant?
+    @ObservationIgnored private let cache: DiskCache
+    @ObservationIgnored private var timelines: [String: TimelineModel] = [:]
+    @ObservationIgnored private var openAgents: Set<String> = []
+    @ObservationIgnored private var connectTask: Task<Void, Never>?
+    /// Set by `stop()`; a stopped session never connects again (a new one replaces it).
+    @ObservationIgnored private var stopped = false
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+    /// When each open conversation asked for its tail, for the open-time log line.
+    @ObservationIgnored private var openStartedAt: [String: ContinuousClock.Instant] = [:]
+    /// Finished conversations opened here; they show as seen while the daemon's clear is on its way.
+    @ObservationIgnored private var seen: SeenAttention
+    /// Agents whose attention clear is in flight (one at a time each).
+    @ObservationIgnored private var clearing: Set<String> = []
+    /// Switching back to a preferred route (LAN), while connected on another.
+    @ObservationIgnored private var upgradeTask: Task<Void, Never>?
+    /// Racing every route after the live one dropped.
+    @ObservationIgnored private var failoverTask: Task<Void, Never>?
+    /// Bumped by each connect, so an older race can't adopt over a newer one.
+    @ObservationIgnored private var routeGeneration = 0
+
+    /// What a session needs from the app: the routes (with targets), settings and the shared log.
+    struct Context {
+        /// The host's routes in preference order (LAN first), each with its Keychain target.
+        var routes: () -> [(route: HostRoute, target: String)]
+        var clientId: String
+        var appVersion: String
+        var autoReconnect: () -> Bool
+        var allowsMutations: () -> Bool
+        var record: (_ level: String, _ message: String) -> Void
+        /// Agents changed: their latest state, and ids that left the live list.
+        var agentsChanged: (_ agents: [AgentSummary], _ removed: [String]) -> Void = { _, _ in }
+        /// The daemon's identity, first seen on this connection.
+        var learnedServerId: (_ serverId: String) -> Void = { _ in }
+    }
+
+    init(host: HostConfig, context: Context) {
+        self.host = host
+        self.context = context
+        cache = DiskCache(hostID: host.id)
+        local = LocalLists.load(for: host.id)
+        seen = SeenAttention.load(for: host.id)
+    }
+
+    public var id: UUID { host.id }
+
+    func rename(_ name: String) { host.name = name }
+
+    /// The host's routes or identity changed (a route added or removed in 设置).
+    func update(_ host: HostConfig) {
+        let removedActive = activeRouteID.map { id in !host.routes.contains { $0.id == id } } ?? false
+        let added = host.routes.contains { route in !self.host.routes.contains { $0.id == route.id } }
+        self.host = host
+        routeStatus = routeStatus.filter { id, _ in host.routes.contains { $0.id == id } }
+        if removedActive {
+            connect()
+        } else if added {
+            upgradeRoute()
+        }
+    }
+
+    public var activeRoute: HostRoute? { host.routes.first { $0.id == activeRouteID } }
+
+    /// Shows the cached list right away, then connects.
+    func start() {
+        setAgents(cache.loadAgents())
+        connect()
+    }
+
+    // MARK: - Connection
+
+    public func reconnectIfNeeded() {
+        switch connection {
+        case .connected, .connecting: break
+        case .idle, .disconnected: connect()
+        }
+    }
+
+    func persist() {
+        guard agentsAreLive || !agents.isEmpty else { return }
+        cache.saveAgents(Array(agents.values))
+        for model in timelines.values where model.isLive {
+            cache.saveTimeline(model.buffer, agentId: model.agentId)
+        }
+    }
+
+    public func refresh() async {
+        guard connection == .connected, let bridge = try? await bridgeReady?.value else {
+            reconnectIfNeeded()
+            return
+        }
+        do {
+            try await bridge.listAgents()
+            if archived != nil { await loadArchived() }
+        } catch {
+            connection = .disconnected(error.localizedDescription)
+        }
+    }
+
+    public func measureLatency() async {
+        guard let bridge = try? await connectedBridge() else { return }
+        latencyMs = try? await bridge.ping()
+    }
+
+    private func connect() {
+        guard !stopped else { return }
+        let routes = context.routes()
+        guard !routes.isEmpty else {
+            connection = .disconnected("找不到该主机的连接凭据，请重新添加")
+            return
+        }
+        connectTask?.cancel()
+        upgradeTask?.cancel()
+        failoverTask?.cancel()
+        routeGeneration += 1
+        let generation = routeGeneration
+        connection = .connecting
+        record("info", routes.count > 1 ? "连接（\(routes.map(\.route.title).joined(separator: " / "))）" : "连接")
+        connectTask = Task {
+            do {
+                let bridge = try await ensureBridge()
+                // Stopped while the runtime was starting. If `stop()` ran before this runtime existed it
+                // couldn't release it (bridgeReady was still nil then), so release it here.
+                if Task.isCancelled || stopped {
+                    if bridgeReady != nil {
+                        bridgeReady = nil
+                        await bridge.shutdown()
+                    }
+                    return
+                }
+                guard let (route, info) = try await race(routes, on: bridge, purpose: "connect", generation: generation) else { return }
+                guard !Task.isCancelled else { return }
+                try await attach(route, info: info, bridge: bridge)
+            } catch {
+                guard !Task.isCancelled else { return }
+                activeRouteID = nil
+                connection = .disconnected(error.localizedDescription)
+                record("error", "连接失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Connects `routes` side by side and adopts the winner (`RouteRace`: first to connect, LAN
+    /// preferred within 300 ms). A route reaching a different daemon than this host's is refused.
+    /// Returns nil when a newer connect took over.
+    private func race(_ routes: [(route: HostRoute, target: String)], on bridge: PaseoBridge, purpose: String,
+                      generation: Int) async throws -> (HostRoute, ServerInfo)? {
+        let expected = host.serverId
+        let reconnect = context.autoReconnect()
+        let clientId = context.clientId
+        let appVersion = context.appVersion
+        let slots = routes.map { "\(purpose):\($0.route.id.uuidString)" }
+        var race = RouteRace(count: routes.count)
+        var infos: [Int: ServerInfo] = [:]
+        var failures: [String] = []
+        for entry in routes { routeStatus[entry.route.id] = .connecting }
+
+        enum Event: Sendable {
+            case done(Int, ServerInfo?, String?)
+            case window
+        }
+        let outcome: Result<(HostRoute, ServerInfo), Error>? = await withTaskGroup(of: Event.self) { group in
+            for (index, entry) in routes.enumerated() {
+                let slot = slots[index]
+                let target = entry.target
+                group.addTask {
+                    do {
+                        return .done(index, try await bridge.attempt(slot: slot, target: target, clientId: clientId,
+                                                                     appVersion: appVersion, reconnect: reconnect), nil)
+                    } catch {
+                        return .done(index, nil, error.localizedDescription)
+                    }
+                }
+            }
+            var timing = false
+            while let event = await group.next() {
+                switch event {
+                case .window:
+                    race.closeWindow()
+                case .done(let index, let info, let error):
+                    let route = routes[index].route
+                    if let info, expected == nil || info.serverId == nil || info.serverId == expected {
+                        infos[index] = info
+                        race.record(index, connected: true)
+                        routeStatus[route.id] = .reachable(connectMs: info.connectMs)
+                    } else {
+                        let reason = info == nil ? error ?? "无法连接" : "连到的不是这台主机的守护进程"
+                        race.record(index, connected: false)
+                        routeStatus[route.id] = .unreachable(reason)
+                        failures.append("\(route.title)：\(reason)")
+                    }
+                }
+                switch race.decision {
+                case .pending:
+                    continue
+                case .wait:
+                    if !timing {
+                        timing = true
+                        group.addTask {
+                            try? await Task.sleep(for: RouteRace.preferenceWindow)
+                            return .window
+                        }
+                    }
+                case .chosen(let index):
+                    group.cancelAll()
+                    // A newer connect started meanwhile: leave the adopting to it.
+                    guard generation == routeGeneration, !stopped else {
+                        for slot in slots { await bridge.dropAttempt(slot: slot) }
+                        return nil
+                    }
+                    // Adopting drops the other attempts, so the group's remaining tasks end promptly.
+                    do {
+                        _ = try await bridge.adopt(slot: slots[index])
+                        return .success((routes[index].route, infos[index]!))
+                    } catch {
+                        return .failure(error)
+                    }
+                case .allFailed:
+                    group.cancelAll()
+                    for slot in slots { await bridge.dropAttempt(slot: slot) }
+                    return .failure(BridgeError.runtime(failures.joined(separator: "；")))
+                }
+            }
+            return .failure(BridgeError.runtime("无法连接"))
+        }
+        return try outcome?.get()
+    }
+
+    /// The adopted route is live: list, reopen open conversations (their rows stay on screen and
+    /// refresh from the new tail), watch workspaces, measure.
+    private func attach(_ route: HostRoute, info: ServerInfo, bridge: PaseoBridge) async throws {
+        let switched = activeRouteID != nil && activeRouteID != route.id && connection == .connected
+        server = info
+        activeRouteID = route.id
+        connection = .connected
+        record("info", switched ? "已切换到\(route.title)线路" : "已连接（\(route.title)，守护进程 \(info.version ?? "?")）")
+        if host.serverId == nil, let serverId = info.serverId { context.learnedServerId(serverId) }
+        if coldStart == nil, let started = bridgeStartedAt {
+            coldStart = ColdStart(transport: info.transport, connectedMs: started.elapsedMs, firstListMs: nil)
+        }
+        try await bridge.listAgents()
+        for agentId in openAgents {
+            _ = try? await bridge.openTimeline(agentId: agentId)
+        }
+        // Pins, and workspace titles as they change (a rename elsewhere, a generated title).
+        do { try await bridge.listPins() } catch { record("warn", "工作区列表加载失败：\(error.localizedDescription)") }
+        latencyMs = try? await bridge.ping()
+    }
+
+    // MARK: - Routes
+
+    /// Connected on a less preferred route (relay): try the preferred ones (LAN) and switch when one
+    /// connects. The open conversation stays on screen. Runs on foreground, network changes and new routes.
+    public func upgradeRoute() {
+        guard !stopped, connection == .connected, upgradeTask == nil, let active = activeRouteID else { return }
+        let routes = context.routes()
+        guard let index = routes.firstIndex(where: { $0.route.id == active }), index > 0 else { return }
+        let better = Array(routes[..<index])
+        let generation = routeGeneration
+        upgradeTask = Task {
+            defer { upgradeTask = nil }
+            guard let bridge = try? await bridgeReady?.value,
+                  let (route, info) = try? await race(better, on: bridge, purpose: "upgrade", generation: generation),
+                  !Task.isCancelled else { return }
+            try? await attach(route, info: info, bridge: bridge)
+        }
+    }
+
+    /// The network changed: on LAN, leaving it fails over at once; on relay, LAN may be back.
+    public func networkChanged(hasLocalNetwork: Bool) {
+        guard !stopped else { return }
+        if connection != .connected {
+            if case .disconnected = connection, context.autoReconnect(), host.routes.count > 1 { connect() }
+            return
+        }
+        switch RoutePlan.onPathChange(active: activeRoute?.kind, routeCount: host.routes.count, hasLocalNetwork: hasLocalNetwork) {
+        case .none: break
+        case .upgrade: upgradeRoute()
+        case .failover:
+            record("info", "已离开局域网，改用其他线路")
+            connect()
+        }
+    }
+
+    /// Tries every route once (设置 › 主机 › 测试线路) without touching the live connection.
+    public func probeRoutes() async {
+        guard let bridge = try? await bridgeReady?.value else { return }
+        let clientId = context.clientId
+        let appVersion = context.appVersion
+        let expected = host.serverId
+        await withTaskGroup(of: (UUID, RouteStatus).self) { group in
+            for entry in context.routes() where entry.route.id != activeRouteID {
+                let routeID = entry.route.id
+                let target = entry.target
+                routeStatus[routeID] = .connecting
+                group.addTask {
+                    do {
+                        let info = try await bridge.probe(target: target, clientId: clientId, appVersion: appVersion)
+                        let foreign = expected != nil && info.serverId != nil && info.serverId != expected
+                        return (routeID, foreign ? .unreachable("连到的不是这台主机的守护进程") : .reachable(connectMs: info.connectMs))
+                    } catch {
+                        return (routeID, .unreachable(error.localizedDescription))
+                    }
+                }
+            }
+            for await (routeID, status) in group { routeStatus[routeID] = status }
+        }
+        await measureLatency()
+    }
+
+    /// Disconnects and releases the JavaScript runtime (the host was disabled or removed).
+    func stop(persisting: Bool = true) {
+        stopped = true
+        connectTask?.cancel()
+        upgradeTask?.cancel()
+        failoverTask?.cancel()
+        saveTask?.cancel()
+        if persisting { persist() }
+        connection = .idle
+        agentsAreLive = false
+        server = nil
+        let bridge = bridgeReady
+        bridgeReady = nil
+        Task {
+            guard let bridge = try? await bridge?.value else { return }
+            try? await bridge.disconnect()
+            await bridge.shutdown()
+        }
+    }
+
+    private func ensureBridge() async throws -> PaseoBridge {
+        if bridgeReady == nil {
+            let started = ContinuousClock.now
+            bridgeStartedAt = started
+            let bridge = PaseoBridge(
+                onEvent: { [weak self] event in
+                    // FIFO onto the main actor: snapshots and later batches keep their order.
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self?.handle(event) } }
+                },
+                onLog: { [weak self] level, message in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self?.record(level, message) } }
+                })
+            bridgeReady = Task {
+                try await bridge.start()
+                return bridge
+            }
+        }
+        do {
+            return try await bridgeReady!.value
+        } catch {
+            bridgeReady = nil
+            throw error
+        }
+    }
+
+    private func record(_ level: String, _ message: String) {
+        context.record(level, "\(host.name)：\(message)")
+    }
+
+    // MARK: - Events
+
+    func handle(_ event: BridgeEvent) {
+        switch event {
+        case .connection(let status, let error):
+            switch status {
+            case "connecting" where connection != .connected: connection = .connecting
+            case "connected":
+                connection = .connected
+                failoverTask?.cancel()
+            case "disconnected":
+                connection = .disconnected(error)
+                agentsAreLive = false
+                record("warn", "连接断开\(error.map { "：\($0)" } ?? "")")
+                scheduleFailover()
+            default: break
+            }
+        case .agents(let reset, let upserts, let removals):
+            var pruned = false
+            for agent in upserts where seen.prune(agent) { pruned = true }
+            var removed = removals
+            if reset {
+                let ids = Set(upserts.map(\.id))
+                removed = agents.keys.filter { !ids.contains($0) }
+                if seen.keep(ids) { pruned = true }
+                setAgents(upserts)
+                agentsAreLive = true
+                if let started = bridgeStartedAt, coldStart?.firstListMs == nil {
+                    coldStart?.firstListMs = started.elapsedMs
+                }
+            } else {
+                for agent in upserts { apply(agent) }
+                for id in removals { agents[id] = nil }
+            }
+            if pruned { seen.save(for: host.id) }
+            scheduleAgentsSave()
+            let changed = upserts.compactMap { incoming in agents[incoming.id] ?? archived?.first { $0.id == incoming.id } }
+            context.agentsChanged(changed, removed)
+        case .pins(let reset, let pins):
+            if reset { pinnedAt = [:] }
+            for (workspaceId, at) in pins { pinnedAt[workspaceId] = at }
+        case .timeline(let agentId, let epoch, let reset, let rows, let hasOlder):
+            guard let model = timelines[agentId] else { return }
+            if reset {
+                model.buffer.reset(epoch: epoch, rows: rows, hasOlder: hasOlder ?? false)
+                model.isLive = true
+                model.error = nil
+                if let started = openStartedAt.removeValue(forKey: agentId) {
+                    record("info", "打开会话：最近 \(rows.count) 行，\(started.elapsedMs) ms")
+                }
+            } else {
+                model.buffer.upsert(rows, epoch: epoch)
+            }
+        case .timelineError(let agentId, let error):
+            timelines[agentId]?.error = error
+        case .workspaceName(let workspaceId, let name):
+            // Agent updates carry the title only when the agent itself changes.
+            for (id, agent) in agents where agent.workspaceId == workspaceId && agent.workspaceName != name {
+                agents[id]?.workspaceName = name
+            }
+            if let archived {
+                self.archived = archived.map { agent in
+                    var agent = agent
+                    if agent.workspaceId == workspaceId { agent.workspaceName = name }
+                    return agent
+                }
+            }
+        }
+    }
+
+    /// The SDK retries the dropped route on its own; with another route, give that 3 s and then race
+    /// them all (away from home Wi-Fi the LAN route never comes back).
+    private func scheduleFailover() {
+        guard host.routes.count > 1, !stopped, context.autoReconnect(), failoverTask == nil else { return }
+        failoverTask = Task {
+            defer { failoverTask = nil }
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, !stopped, connection != .connected else { return }
+            connect()
+        }
+    }
+
+    private func stamped(_ agent: AgentSummary) -> AgentSummary {
+        var agent = seen.apply(agent)
+        agent.hostID = host.id
+        // The bridge already applies this; agents cached by older builds (untrimmed, no server check) get it here.
+        agent.parentAgentId = ParentLink.parentID(agentLabel: agent.parentAgentId, serverLabel: agent.parentServerId,
+                                                  hostServerId: server?.serverId ?? host.serverId)
+        return agent
+    }
+
+    /// Archived agents leave the live list and join the archived one (if loaded), and back.
+    private func apply(_ agent: AgentSummary) {
+        let agent = stamped(agent)
+        if agent.isArchived {
+            agents[agent.id] = nil
+            if archived != nil {
+                archived!.removeAll { $0.id == agent.id }
+                archived!.insert(agent, at: 0)
+            }
+        } else {
+            agents[agent.id] = agent
+            archived?.removeAll { $0.id == agent.id }
+        }
+    }
+
+    /// The list arrives in pages and then as live batches; write the cache once it settles.
+    private func scheduleAgentsSave() {
+        saveTask?.cancel()
+        saveTask = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            cache.saveAgents(Array(agents.values))
+        }
+    }
+
+    private func setAgents(_ list: [AgentSummary]) {
+        agents = Dictionary(list.filter { !$0.isArchived }.map { ($0.id, stamped($0)) }, uniquingKeysWith: { $1 })
+    }
+
+    /// Mark-unread works per workspace on the daemon (it picks the workspace's latest
+    /// finished conversation), so it is only offered when this is the only one there.
+    public func canMarkUnread(_ agent: AgentSummary) -> Bool {
+        guard server?.canMarkUnread == true, let workspaceId = agent.workspaceId,
+              agent.bucket == .done, !agent.isArchived else { return false }
+        return !agents.values.contains { $0.workspaceId == workspaceId && $0.id != agent.id }
+    }
+
+    public func isPinned(_ agent: AgentSummary) -> Bool {
+        agent.workspaceId.map { pinnedAt[$0] != nil } ?? false
+    }
+
+    public func loadArchived() async {
+        guard let bridge = try? await connectedBridge() else { return }
+        do {
+            archived = try await bridge.listArchived().map(stamped)
+        } catch {
+            record("error", "已归档列表加载失败：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Device-only lists
+
+    func updateLocal(_ change: (inout LocalLists) -> Void) {
+        change(&local)
+        local.save(for: host.id)
+    }
+
+    // MARK: - Conversations
+
+    public func timeline(for agentId: String) -> TimelineModel {
+        if let model = timelines[agentId] { return model }
+        let model = TimelineModel(agentId: agentId, cached: cache.loadTimeline(agentId: agentId))
+        timelines[agentId] = model
+        return model
+    }
+
+    public func open(_ agentId: String) async {
+        let model = timeline(for: agentId)
+        openAgents.insert(agentId)
+        // While disconnected, connect() opens it once the socket is back.
+        guard connection == .connected, let bridge = try? await bridgeReady?.value else { return }
+        openStartedAt[agentId] = .now
+        do {
+            try await bridge.openTimeline(agentId: agentId)
+        } catch {
+            model.error = error.localizedDescription
+        }
+        // Opening a finished conversation reads it, as in the official app; a pending
+        // permission keeps its attention until answered.
+        if let agent = agents[agentId], agent.isUnread, agent.attentionReason != "permission", context.allowsMutations() {
+            await clearAttention(agent)
+        }
+    }
+
+    public func close(_ agentId: String) {
+        openAgents.remove(agentId)
+        if let model = timelines.removeValue(forKey: agentId), model.isLive {
+            cache.saveTimeline(model.buffer, agentId: agentId)
+        }
+        Task { try? await bridgeReady?.value.closeTimeline(agentId: agentId) }
+    }
+
+    public func loadOlder(_ agentId: String) async {
+        guard let model = timelines[agentId], model.isLive, model.buffer.hasOlder, !model.isLoadingOlder,
+              let bridge = try? await bridgeReady?.value else { return }
+        model.isLoadingOlder = true
+        defer { model.isLoadingOlder = false }
+        do {
+            let page = try await bridge.loadOlder(agentId: agentId)
+            if page.epoch == model.buffer.epoch {
+                model.buffer.prepend(page.rows, hasOlder: page.hasOlder)
+            }
+        } catch {
+            model.error = error.localizedDescription
+        }
+    }
+
+    // MARK: - Files (read-only)
+
+    /// An image file on this host, through the daemon's file read, capped at `ImageSource.maxBytes`.
+    public func readImage(cwd: String, path: String) async throws -> Data {
+        try await connectedBridge().readImage(cwd: cwd, path: path, maxBytes: ImageSource.maxBytes)
+    }
+
+    public func fileSize(cwd: String, path: String) async -> Int? {
+        guard let bridge = try? await connectedBridge() else { return nil }
+        return (try? await bridge.fileSize(cwd: cwd, path: path)) ?? nil
+    }
+
+    // MARK: - New conversation
+
+    public func launchOptions() async throws -> LaunchOptions {
+        try await connectedBridge().launchOptions()
+    }
+
+    public func providers(cwd: String?) async throws -> [ProviderInfo] {
+        try await connectedBridge().providers(cwd: cwd)
+    }
+
+    /// Returns the new agent's id.
+    func createConversation(_ launch: LaunchRequest) async throws -> String {
+        try await mutatingBridge().createConversation(launch)
+    }
+
+    // MARK: - Actions
+
+    func send(_ text: String, to agentId: String, steer: Bool, messageId: String) async throws {
+        try await mutatingBridge().sendMessage(agentId: agentId, text: text, steer: steer, messageId: messageId)
+    }
+
+    func cancel(_ agentId: String) async throws {
+        try await mutatingBridge().cancelAgent(agentId: agentId)
+    }
+
+    func respond(to request: PermissionRequest, of agentId: String, _ response: PermissionResponse) async throws {
+        try await mutatingBridge().respondToPermission(agentId: agentId, requestId: request.id, response: response)
+    }
+
+    /// Leaves the list right away. On failure the row comes back (unless something newer
+    /// replaced it) and the list resyncs, since the daemon may have archived it anyway.
+    func archive(_ agent: AgentSummary) async throws {
+        let bridge = try await mutatingBridge()
+        agents[agent.id] = nil
+        do {
+            try await bridge.archiveAgent(agent.id)
+            if archived != nil, !archived!.contains(where: { $0.id == agent.id }) {
+                var gone = agent
+                gone.archivedAt = Date.now.timeIntervalSince1970 * 1000
+                archived!.insert(gone, at: 0)
+            }
+        } catch {
+            if agents[agent.id] == nil { agents[agent.id] = agent }
+            Task { await refresh() }
+            throw error
+        }
+    }
+
+    func unarchive(_ agent: AgentSummary) async throws {
+        try await mutatingBridge().unarchiveAgent(agent.id)
+    }
+
+    func delete(_ agent: AgentSummary) async throws {
+        let bridge = try await mutatingBridge()
+        agents[agent.id] = nil
+        archived?.removeAll { $0.id == agent.id }
+        do {
+            try await bridge.deleteAgent(agent.id)
+        } catch {
+            if agent.isArchived {
+                if archived?.contains(where: { $0.id == agent.id }) == false { archived?.insert(agent, at: 0) }
+            } else if agents[agent.id] == nil {
+                agents[agent.id] = agent
+            }
+            Task { await refresh() }
+            throw error
+        }
+    }
+
+    /// Renames what the list shows: the workspace title (shared by the workspace's
+    /// conversations), or the agent's own title when it has no workspace.
+    func rename(_ agent: AgentSummary, to name: String) async throws {
+        let bridge = try await mutatingBridge()
+        // A sub-agent shares its parent's workspace and shows its own title, so that is what changes.
+        guard let workspaceId = agent.workspaceId, !agent.isSubAgent else {
+            try await bridge.renameAgent(agent.id, to: name)
+            return
+        }
+        let previous = agents.values.filter { $0.workspaceId == workspaceId }
+        for var member in previous {
+            member.workspaceName = name
+            agents[member.id] = member
+        }
+        do {
+            try await bridge.renameWorkspace(workspaceId, to: name)
+        } catch {
+            for member in previous where agents[member.id]?.workspaceName == name { agents[member.id] = member }
+            throw error
+        }
+    }
+
+    func addLabels(_ labels: [String: String], to agent: AgentSummary) async throws {
+        try await mutatingBridge().addLabels(labels, to: agent.id)
+    }
+
+    /// Pins the conversation's workspace, the unit the daemon pins.
+    func setPinned(_ pinned: Bool, _ agent: AgentSummary) async throws {
+        guard let workspaceId = agent.workspaceId else { throw BridgeError.runtime("该会话没有工作区，无法置顶") }
+        let bridge = try await mutatingBridge()
+        let previous = pinnedAt[workspaceId]
+        let optimistic = pinned ? Date.now.timeIntervalSince1970 * 1000 : nil
+        pinnedAt[workspaceId] = optimistic
+        do {
+            try await bridge.setPinned(pinned, workspaceId: workspaceId)
+        } catch {
+            if pinnedAt[workspaceId] == optimistic { pinnedAt[workspaceId] = previous }
+            // The daemon may have applied it; re-list so the pin set matches it again.
+            Task { try? await bridge.listPins() }
+            throw error
+        }
+    }
+
+    func markRead(_ agent: AgentSummary) async throws {
+        let bridge = try await mutatingBridge()
+        markSeen(agent)
+        try await bridge.markRead(agent.id)
+    }
+
+    /// Shows the conversation as seen at once, then clears its attention on the daemon: one clear
+    /// per agent at a time, and never waited on past 5 s (a failed resume can leave it unanswered).
+    private func clearAttention(_ agent: AgentSummary) async {
+        markSeen(agent)
+        guard !clearing.contains(agent.id), let bridge = try? await mutatingBridge() else { return }
+        clearing.insert(agent.id)
+        let work = Task { [weak self] in
+            try? await bridge.markRead(agent.id)
+            self?.clearing.remove(agent.id)
+        }
+        let timeout = Task { try? await Task.sleep(for: .seconds(5)) }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await work.value }
+            group.addTask { await timeout.value }
+            await group.next()
+            timeout.cancel()
+        }
+    }
+
+    private func markSeen(_ agent: AgentSummary) {
+        guard seen.view(agent) else { return }
+        seen.save(for: host.id)
+        if let current = agents[agent.id] { agents[agent.id] = stamped(current) }
+    }
+
+    /// The daemon marks the workspace's latest finished conversation unread.
+    func markUnread(_ agent: AgentSummary) async throws {
+        guard let workspaceId = agent.workspaceId else { throw BridgeError.runtime("该会话没有工作区") }
+        try await mutatingBridge().markUnread(workspaceId: workspaceId)
+    }
+
+    func set(_ setting: PaseoBridge.AgentSetting, to id: String, for agent: AgentSummary) async throws {
+        try await mutatingBridge().set(setting, to: id, for: agent.id)
+    }
+
+    private func connectedBridge() async throws -> PaseoBridge {
+        guard connection == .connected, let bridge = try await bridgeReady?.value else {
+            throw BridgeError.runtime("未连接到 \(host.name)")
+        }
+        return bridge
+    }
+
+    /// The bridge for a daemon write. Read-only sessions refuse it, logging which call it was
+    /// (设置 › 诊断) so an automated session shows what a gesture tried to change.
+    private func mutatingBridge(_ action: String = #function) async throws -> PaseoBridge {
+        guard context.allowsMutations() else {
+            record("info", "只读模式：已跳过 \(action)")
+            throw BridgeError.readOnly(action: action)
+        }
+        return try await connectedBridge()
+    }
+}
+
+extension ContinuousClock.Instant {
+    var elapsedMs: Int {
+        let elapsed = ContinuousClock.now - self
+        return Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+    }
+}
