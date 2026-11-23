@@ -6,12 +6,14 @@
 	<string>Paseo</string>
 	<key>CFBundleShortVersionString</key>
 	<string>0.1.0</string>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>Paseo 需要访问局域网以连接你电脑上的 Paseo 守护进程。</string>
+	<key>CFBundleVersion</key>
+	<string>2</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Paseo 需要访问局域网以连接你电脑上的 Paseo 守护进程。</string>
 </dict>
 </plist>
