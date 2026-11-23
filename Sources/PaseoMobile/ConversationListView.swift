@@ -30,7 +30,9 @@ struct ConversationListView: View {
         let sections = sections
         let badges = rowBadges
         let family = store.subAgents
-        let holder = selectionHolder(in: sections, family: family)
+        // What each row holds, as the list folded it (sub-agents, and the rest of a workspace).
+        let folded = ListArrangement.family(listSource, options: listOptions)
+        let holder = selectionHolder(in: sections, folded: folded)
         TimelineView(.everyMinute) { context in
             list(highlighting: holder) {
                 ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
@@ -42,7 +44,7 @@ struct ConversationListView: View {
                                     showsPin: section.kind != .pinned && store.isPinned(agent),
                                     showsProject: showsProject(in: section),
                                     hostBadge: agent.hostID.flatMap { badges[$0] },
-                                    subAgents: family.rollup(of: agent),
+                                    subAgents: folded.rollup(of: agent),
                                     parentTitle: family.parent(of: agent)?.displayTitle), holdsSelection: agent.ref == holder)
                             }
                             if section.kind == .pinned && section.agents.count > Self.pinnedPreview {
@@ -106,12 +108,18 @@ struct ConversationListView: View {
     #endif
 
     /// The row standing for the open conversation when that conversation isn't a row itself: a
-    /// sub-agent folded under its parent highlights the parent, so the sidebar shows where you are.
-    private func selectionHolder(in sections: [ListSection], family: SubAgentFamily) -> AgentRef? {
-        guard let ref = selection?.wrappedValue, let agent = store.agent(ref) else { return nil }
+    /// conversation folded under another row (its parent, its workspace's lead, or theirs) highlights
+    /// that row, so the sidebar shows where you are.
+    private func selectionHolder(in sections: [ListSection], folded: SubAgentFamily) -> AgentRef? {
+        guard let ref = selection?.wrappedValue, var agent = store.agent(ref) else { return nil }
         let rows = Set(sections.flatMap { visibleAgents(in: $0).map(\.key) })
-        guard !rows.contains(agent.key), let parent = family.parent(of: agent), rows.contains(parent.key) else { return nil }
-        return parent.ref
+        guard !rows.contains(agent.key) else { return nil }
+        var seen: Set<String> = [agent.key]
+        while let holder = folded.holder(of: agent), seen.insert(holder.key).inserted {
+            if rows.contains(holder.key) { return holder.ref }
+            agent = holder
+        }
+        return nil
     }
 
     /// With a selection the rows select (and highlight) instead of pushing.
@@ -133,12 +141,18 @@ struct ConversationListView: View {
 
     /// Every enabled host's conversations in one list (or the filtered host's).
     private var arrangedSections: [ListSection] {
+        ListArrangement.sections(listSource, pinnedAt: store.pinKeys, options: listOptions)
+    }
+
+    private var listOptions: ListOptions {
         let hidden = store.hiddenKeys
-        let options = ListOptions(grouping: grouping, sort: sort, filter: filter, query: query,
-                                  provider: providerFilter, host: hostFilter, hiddenAgents: hidden.agents, hiddenProjects: hidden.projects,
-                                  hostNames: hostFilter == nil ? store.hostNames : [:])
-        let source = filter == .archived ? store.archivedAgents ?? [] : store.allAgents
-        return ListArrangement.sections(source, pinnedAt: store.pinKeys, options: options)
+        return ListOptions(grouping: grouping, sort: sort, filter: filter, query: query,
+                           provider: providerFilter, host: hostFilter, hiddenAgents: hidden.agents, hiddenProjects: hidden.projects,
+                           hostNames: hostFilter == nil ? store.hostNames : [:])
+    }
+
+    private var listSource: [AgentSummary] {
+        filter == .archived ? store.archivedAgents ?? [] : store.allAgents
     }
 
     /// The filtered host, while it is still enabled.

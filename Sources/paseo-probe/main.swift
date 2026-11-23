@@ -196,12 +196,22 @@ do {
     print("[\(label)] agents=\(agents.count) full list \(ms(since: listStart)) ms; first page shown \(firstList) ms after JSContext creation; all pages \(ms(since: start)) ms")
     print("[\(label)] buckets: \(histogram(agents.map(\.bucket.rawValue)))")
     print("[\(label)] projects=\(Set(agents.map(\.projectKey)).count) pendingPermissions=\(agents.reduce(0) { $0 + $1.pendingPermissions.count })")
-    // Sub-agents: how many rows the plain list shows once children fold under listed parents.
+    // Sub-agents: how many rows the plain list shows once children fold under listed parents; then
+    // once each workspace's conversations fold under its newest too (what the app lists).
     let family = SubAgentFamily(agents)
     let children = agents.filter(\.isSubAgent)
-    let folded = agents.count - ListArrangement.sections(agents, pinnedAt: [:], options: ListOptions(grouping: .none)).reduce(0) { $0 + $1.agents.count }
+    let subAgentRows = agents.filter { family.holder(of: $0) == nil }.count
     let parents = agents.compactMap { family.rollup(of: $0) }
-    print("[\(label)] sub-agents=\(children.count) folded=\(folded) top-level rows=\(agents.count - folded) parents=\(parents.count) largest=\(parents.map(\.count).max() ?? 0) working=\(parents.reduce(0) { $0 + $1.running }) waiting=\(parents.reduce(0) { $0 + $1.needsInput })")
+    print("[\(label)] sub-agents=\(children.count) folded=\(agents.count - subAgentRows) top-level rows=\(subAgentRows) parents=\(parents.count) largest=\(parents.map(\.count).max() ?? 0) working=\(parents.reduce(0) { $0 + $1.running }) waiting=\(parents.reduce(0) { $0 + $1.needsInput })")
+    let folded = ListArrangement.family(agents, options: ListOptions())
+    let rows = ListArrangement.sections(agents, pinnedAt: [:], options: ListOptions(grouping: .none)).flatMap(\.agents)
+    let leads = rows.compactMap { row in folded.rollup(of: row).map { (row, $0) } }.filter { $0.1.isWorkspace }
+    let workspaces = Set(agents.compactMap(\.pinKey)).count
+    let loose = agents.filter { $0.workspaceId == nil }.count
+    print("[\(label)] workspaces=\(workspaces) no-workspace=\(loose) rows before=\(subAgentRows) after=\(rows.count) workspace leads=\(leads.count) largest=\(leads.map(\.1.count).max() ?? 0) working=\(leads.reduce(0) { $0 + $1.1.running }) waiting=\(leads.reduce(0) { $0 + $1.1.needsInput })")
+    if let top = leads.max(by: { $0.1.count < $1.1.count }) { print("[\(label)] largest workspace: \(top.0.displayTitle.prefix(30)) holds \(top.1.count)") }
+    let recent = rows.sorted { $0.updatedAt > $1.updatedAt }.prefix(30)
+    print("[\(label)] 30 most recent rows: \(Set(recent.map(\.displayTitle)).count) distinct titles, \(recent.compactMap(\.pinKey).count - Set(recent.compactMap(\.pinKey)).count) repeated workspaces")
 
     if let wanted = value(after: "--images") {
         // Read-only: the images of the conversation titled like `wanted`, through the app's

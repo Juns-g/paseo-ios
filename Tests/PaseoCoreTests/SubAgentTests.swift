@@ -6,11 +6,11 @@ private let mini = UUID(uuidString: "00000000-0000-0000-0000-00000000000A")!
 private let laptop = UUID(uuidString: "00000000-0000-0000-0000-00000000000B")!
 
 private func agent(_ id: String, parent: String? = nil, on host: UUID = laptop, bucket: StatusBucket = .done,
-                   updated: Double = 1, provider: String = "claude", title: String? = nil) -> AgentSummary {
+                   updated: Double = 1, provider: String = "claude", title: String? = nil, workspace: String? = nil) -> AgentSummary {
     var agent = AgentSummary(
         id: id, title: title ?? id, provider: provider, model: nil, cwd: "/", projectKey: "/p", projectName: "p",
         workspaceName: nil, status: bucket == .running ? "running" : "idle", bucket: bucket, createdAt: 0, updatedAt: updated,
-        lastUserMessageAt: nil, lastError: nil, archivedAt: nil, workspaceId: "ws-\(parent ?? id)", branch: "main", labels: [:],
+        lastUserMessageAt: nil, lastError: nil, archivedAt: nil, workspaceId: workspace ?? "ws-\(parent ?? id)", branch: "main", labels: [:],
         parentAgentId: parent, attentionReason: nil, modeId: nil, modes: [], thinkingOptionId: nil,
         contextUsedTokens: nil, contextMaxTokens: nil, pendingPermissions: [])
     agent.hostID = host
@@ -61,9 +61,11 @@ private func rows(_ sections: [ListSection]) -> [String] { sections.flatMap { $0
     // A parent on the other host with the same id holds nothing here.
     let crossHost = [agent("p", on: mini), agent("c", parent: "p", on: laptop)]
     #expect(rows(ListArrangement.sections(crossHost, pinnedAt: [:], options: ListOptions(grouping: .none))).sorted() == ["c", "p"])
-    // A parent that is hidden or filtered out doesn't hold its children: they stay reachable.
+    // A parent that is hidden or filtered out doesn't hold its children: they stay reachable, as
+    // their workspace's row (they share the parent's), led by the newest.
     let hidden = ListArrangement.sections(agents, pinnedAt: [:], options: ListOptions(grouping: .none, hiddenAgents: [HostScope.key("p", on: laptop)]))
-    #expect(rows(hidden) == ["c1", "c2", "orphan", "q"])
+    #expect(rows(hidden) == ["c1", "orphan", "q"])
+    #expect(ListArrangement.family(agents, options: ListOptions(hiddenAgents: [HostScope.key("p", on: laptop)])).children(of: agents[1]).map(\.id) == ["c2"])
     let other = agents + [agent("x", parent: "p", provider: "codex")]
     let codex = ListArrangement.sections(other, pinnedAt: [:], options: ListOptions(grouping: .none, provider: "codex"))
     #expect(rows(codex) == ["x"])
@@ -90,6 +92,59 @@ private func rows(_ sections: [ListSection]) -> [String] { sections.flatMap { $0
     let family = SubAgentFamily(agents)
     #expect(family.parent(of: agents[1])?.displayTitle == "部署")
     #expect(family.parent(of: agents[0]) == nil)
+}
+
+// MARK: - Workspaces
+
+@Test func aWorkspaceIsOneRowLedByItsNewest() {
+    let agents = [agent("d1", updated: 1, workspace: "daily"), agent("d3", updated: 3, workspace: "daily"),
+                  agent("d2", bucket: .needsInput, updated: 2, workspace: "daily"), agent("solo", updated: 4)]
+    let plain = ListArrangement.sections(agents, pinnedAt: [:], options: ListOptions(grouping: .none))
+    #expect(rows(plain) == ["solo", "d3"])
+    let family = ListArrangement.family(agents, options: ListOptions(grouping: .none))
+    let lead = agents[1]
+    // The lead shows the waiting member, and lists it first.
+    #expect(family.rollup(of: lead) == .init(count: 2, running: 0, needsInput: 1, isWorkspace: true))
+    #expect(family.rollup(of: lead)?.text == "会话 1 待处理" && family.rollup(of: lead)?.title == "同工作区 2")
+    #expect(family.children(of: lead).map(\.id) == ["d2", "d1"])
+    #expect(family.holder(of: agents[0])?.id == "d3" && family.parent(of: agents[0]) == nil)
+    #expect(SubAgentFamily(agents, foldsWorkspaces: true).rollup(of: agents[2]) == nil)
+    // The lead carries the workspace's pin; the live member doesn't leave the pinned row for 进行中.
+    let pinned = ListArrangement.sections(agents, pinnedAt: [HostScope.key("daily", on: laptop): 1], options: ListOptions(grouping: .live))
+    #expect(pinned.map { "\($0.title)=\($0.agents.map(\.id))" } == ["置顶=[\"d3\"]", "已完成=[\"solo\"]"])
+    // Search, filters and the archived list show members as rows of their own; so does a hidden lead's.
+    #expect(rows(ListArrangement.sections(agents, pinnedAt: [:], options: ListOptions(grouping: .none, query: "d"))) == ["solo", "d3", "d2", "d1"])
+    #expect(rows(ListArrangement.sections(agents, pinnedAt: [:], options: ListOptions(grouping: .none, filter: .needsInput))) == ["d2"])
+    #expect(ListArrangement.family(agents, options: ListOptions(filter: .needsInput)).rollup(of: lead) == nil)
+    // A provider filter is a filter too: each matching member is a row.
+    #expect(rows(ListArrangement.sections(agents, pinnedAt: [:], options: ListOptions(grouping: .none, provider: "claude"))) == ["solo", "d3", "d2", "d1"])
+    let hidden = ListOptions(grouping: .none, hiddenAgents: [HostScope.key("d3", on: laptop)])
+    #expect(rows(ListArrangement.sections(agents, pinnedAt: [:], options: hidden)) == ["solo", "d2"])
+}
+
+@Test func workspacesFoldOnlyWithAnIdAndOnOneHost() {
+    var loose = agent("a", updated: 2)
+    loose.workspaceId = nil
+    var other = agent("b", updated: 1)
+    other.workspaceId = nil
+    let crossHost = [agent("m", on: mini, updated: 3, workspace: "w"), agent("l", on: laptop, updated: 4, workspace: "w")]
+    #expect(rows(ListArrangement.sections([loose, other] + crossHost, pinnedAt: [:], options: ListOptions(grouping: .none))) == ["l", "m", "a", "b"])
+}
+
+@Test func aParentOutranksItsChildrenAndBringsThemAlong() {
+    // The children are newer, but only the parent and the newer sibling can lead.
+    let agents = [agent("p", updated: 2, workspace: "w"), agent("c", parent: "p", bucket: .running, updated: 9, workspace: "w"),
+                  agent("s", updated: 5, workspace: "w")]
+    #expect(rows(ListArrangement.sections(agents, pinnedAt: [:], options: ListOptions(grouping: .none))) == ["s"])
+    let family = ListArrangement.family(agents, options: ListOptions())
+    // The folded parent's running child still shows on the lead, and in its list.
+    #expect(family.rollup(of: agents[2]) == .init(count: 2, running: 1, needsInput: 0, isWorkspace: true))
+    #expect(family.children(of: agents[2]).map(\.id) == ["c", "p"])
+    #expect(family.rollup(of: agents[0])?.text == "子任务 1 运行中")
+    // Alone with its children, a parent leads its workspace and still says 子任务.
+    let alone = Array(agents.prefix(2))
+    #expect(rows(ListArrangement.sections(alone, pinnedAt: [:], options: ListOptions(grouping: .none))) == ["p"])
+    #expect(ListArrangement.family(alone, options: ListOptions()).rollup(of: agents[0])?.title == "子任务 1")
 }
 
 // MARK: - Roll-up and the children list

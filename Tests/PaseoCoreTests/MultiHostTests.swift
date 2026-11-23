@@ -24,7 +24,7 @@ private func layout(_ sections: [ListSection]) -> [String] {
 @Test func hostsMergeIntoOneListWithoutCollidingProjectsOrPins() {
     // Both Macs have the same project path and even the same workspace id; only the laptop's is pinned.
     let agents = [
-        agent("m1", on: mini, updated: 30), agent("m2", on: mini, updated: 10),
+        agent("m1", on: mini, updated: 30), agent("m2", on: mini, updated: 10, workspace: "ws-3"),
         agent("b1", on: laptop, updated: 20), agent("b2", on: laptop, updated: 40, workspace: "ws-2"),
     ]
     let pins = [HostScope.key("ws-2", on: laptop): 1.0]
@@ -68,11 +68,12 @@ private func layout(_ sections: [ListSection]) -> [String] {
 }
 
 @Test func heldListKeepsRowsInTheirSectionsWhileADialogIsOpen() {
-    let held = ListArrangement.sections([agent("a", on: mini, bucket: .running, updated: 2), agent("b", on: mini, updated: 1)],
+    // Each in its own workspace, so none folds under another.
+    let held = ListArrangement.sections([agent("a", on: mini, bucket: .running, updated: 2, workspace: "a"), agent("b", on: mini, updated: 1, workspace: "b")],
                                         pinnedAt: [:], options: ListOptions(grouping: .live))
     #expect(layout(held) == ["进行中=a", "已完成=b"])
     // a finishes (it would move to 已完成 and re-sort), b is gone, c arrives.
-    let fresh = ListArrangement.sections([agent("a", on: mini, updated: 9), agent("c", on: mini, bucket: .running, updated: 5)],
+    let fresh = ListArrangement.sections([agent("a", on: mini, updated: 9, workspace: "a"), agent("c", on: mini, bucket: .running, updated: 5, workspace: "c")],
                                          pinnedAt: [:], options: ListOptions(grouping: .live))
     #expect(layout(fresh) == ["进行中=c", "已完成=a"])
     let still = ListArrangement.holding(fresh, in: held)

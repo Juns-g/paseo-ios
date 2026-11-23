@@ -21,25 +21,38 @@ public enum ParentLink {
 /// own while its parent is there to hold it; the parent row says how many it has and whether any is
 /// working or waiting. A child whose parent isn't loaded (archived, or past the listed pages) stays a
 /// normal row, so nothing becomes unreachable.
+///
+/// With `foldsWorkspaces`, conversations of one workspace also fold into one row, as the official
+/// sidebar lists a workspace once with its agents as tabs: the newest that isn't a held child leads
+/// (so a parent outranks its own children), the others fold under it. No workspace id, no folding.
 public struct SubAgentFamily: Sendable {
-    /// What a parent row says about its children.
+    /// What a holding row says about what it holds.
     public struct Rollup: Equatable, Sendable {
         public var count = 0
         public var running = 0
         public var needsInput = 0
+        /// Some of them are workspace siblings rather than sub-agents.
+        public var isWorkspace = false
 
-        public init(count: Int = 0, running: Int = 0, needsInput: Int = 0) {
+        public init(count: Int = 0, running: Int = 0, needsInput: Int = 0, isWorkspace: Bool = false) {
             self.count = count
             self.running = running
             self.needsInput = needsInput
+            self.isWorkspace = isWorkspace
         }
 
-        /// "13 个子任务", "子任务 2 运行中", or "子任务 1 待处理" (waiting outranks working).
+        private var noun: String { isWorkspace ? "会话" : "子任务" }
+
+        /// "13 个子任务", "子任务 2 运行中", or "子任务 1 待处理" (waiting outranks working); "3 个会话"
+        /// and so on for a workspace.
         public var text: String {
-            if needsInput > 0 { return "子任务 \(needsInput) 待处理" }
-            if running > 0 { return "子任务 \(running) 运行中" }
-            return "\(count) 个子任务"
+            if needsInput > 0 { return "\(noun) \(needsInput) 待处理" }
+            if running > 0 { return "\(noun) \(running) 运行中" }
+            return "\(count) 个\(noun)"
         }
+
+        /// The pill over a conversation: "子任务 13" or "同工作区 3".
+        public var title: String { "\(isWorkspace ? "同工作区" : "子任务") \(count)" }
 
         /// What a list row shows after its symbol: "13", "2 运行中" or "1 待处理".
         public var compactText: String {
@@ -49,19 +62,46 @@ public struct SubAgentFamily: Sendable {
         }
     }
 
-    /// Parent key → its loaded, unarchived children, keyed across hosts (`AgentSummary.key`).
-    private var children: [String: [AgentSummary]] = [:]
+    /// Folded key → the key of the row holding it (its parent, or its workspace's lead), across hosts
+    /// (`AgentSummary.key`).
+    private var holders: [String: String] = [:]
+    /// Holder key → what it holds directly.
+    private var held: [String: [AgentSummary]] = [:]
+    /// Keys folded as workspace siblings rather than as children.
+    private var siblings: Set<String> = []
     private var agents: [String: AgentSummary] = [:]
 
     /// `agents` are every host's loaded, unarchived conversations.
-    public init(_ agents: some Collection<AgentSummary>) {
+    public init(_ agents: some Collection<AgentSummary>, foldsWorkspaces: Bool = false) {
         for agent in agents where !agent.isArchived {
             self.agents[agent.key] = agent
         }
         for agent in self.agents.values {
             guard let parent = Self.parentKey(of: agent), parent != agent.key, self.agents[parent] != nil else { continue }
-            children[parent, default: []].append(agent)
+            holders[agent.key] = parent
         }
+        if foldsWorkspaces {
+            let open = self.agents.values.filter { holders[$0.key] == nil }
+            var leads: [String: AgentSummary] = [:]
+            for agent in open {
+                guard let workspace = agent.pinKey else { continue }
+                if let lead = leads[workspace], !Self.outranks(agent, lead) { continue }
+                leads[workspace] = agent
+            }
+            for agent in open {
+                guard let lead = agent.pinKey.flatMap({ leads[$0] }), lead.key != agent.key else { continue }
+                holders[agent.key] = lead.key
+                siblings.insert(agent.key)
+            }
+        }
+        for (member, holder) in holders {
+            held[holder, default: []].append(self.agents[member]!)
+        }
+    }
+
+    /// Newer first; the key settles a tie, so the lead doesn't flip between updates.
+    private static func outranks(_ lhs: AgentSummary, _ rhs: AgentSummary) -> Bool {
+        lhs.updatedAt != rhs.updatedAt ? lhs.updatedAt > rhs.updatedAt : lhs.key < rhs.key
     }
 
     public static func parentKey(of agent: AgentSummary) -> String? {
@@ -73,18 +113,39 @@ public struct SubAgentFamily: Sendable {
         Self.parentKey(of: agent).flatMap { agents[$0] }.flatMap { $0.key == agent.key ? nil : $0 }
     }
 
-    /// Children to list under a parent: running or waiting first, then the newest.
+    /// The row an agent folds under: its parent, or its workspace's lead. Nil for a row of its own.
+    public func holder(of agent: AgentSummary) -> AgentSummary? {
+        holders[agent.key].flatMap { agents[$0] }
+    }
+
+    /// Everything folded under a row, its members' own children included (a parent folded under its
+    /// workspace's lead brings its children along).
+    private func members(of agent: AgentSummary) -> [AgentSummary] {
+        var seen: Set<String> = [agent.key]
+        var result: [AgentSummary] = []
+        var queue = held[agent.key] ?? []
+        while let next = queue.popLast() {
+            guard seen.insert(next.key).inserted else { continue }
+            result.append(next)
+            queue += held[next.key] ?? []
+        }
+        return result
+    }
+
+    /// What to list under a row: running or waiting first, then the newest.
     public func children(of agent: AgentSummary) -> [AgentSummary] {
-        (children[agent.key] ?? []).sorted { lhs, rhs in
+        members(of: agent).sorted { lhs, rhs in
             let left = ListArrangement.isLive(lhs), right = ListArrangement.isLive(rhs)
             return left != right ? left : lhs.updatedAt > rhs.updatedAt
         }
     }
 
     public func rollup(of agent: AgentSummary) -> Rollup? {
-        guard let members = children[agent.key], !members.isEmpty else { return nil }
+        let members = members(of: agent)
+        guard !members.isEmpty else { return nil }
         return Rollup(count: members.count,
                       running: members.filter { $0.bucket == .running || $0.isRunning }.count,
-                      needsInput: members.filter { $0.bucket == .needsInput }.count)
+                      needsInput: members.filter { $0.bucket == .needsInput }.count,
+                      isWorkspace: members.contains { siblings.contains($0.key) })
     }
 }

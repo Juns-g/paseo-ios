@@ -4,7 +4,8 @@
 import PaseoCore
 import SwiftUI
 
-/// Over a parent's composer: "⑂ 子任务 13 · 2 运行中". Opens the list of its sub-agents.
+/// Over a parent's composer: "⑂ 子任务 13 · 2 运行中" (or "同工作区 3" for a workspace's lead).
+/// Opens the list of what it holds.
 struct SubAgentsPill: View {
     let agent: AgentSummary
     @Environment(AppStore.self) private var store
@@ -13,14 +14,14 @@ struct SubAgentsPill: View {
     @State private var showsList = false
 
     var body: some View {
-        let family = store.subAgents
+        let family = store.folded
         if let rollup = family.rollup(of: agent) {
             Button {
                 showsList = true
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.triangle.branch")
-                    Text("子任务 \(rollup.count)")
+                    Text(rollup.title)
                     if rollup.needsInput > 0 {
                         Text("· \(rollup.needsInput) 待处理").foregroundStyle(AgentCue.needsInput.color)
                     } else if rollup.running > 0 {
@@ -37,7 +38,7 @@ struct SubAgentsPill: View {
             }
             .buttonStyle(.plain)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityLabel("子任务 \(rollup.count) 个，\(rollup.text)")
+            .accessibilityLabel("\(rollup.title) 个，\(rollup.text)")
             .sheet(isPresented: $showsList) {
                 SubAgentsSheet(parent: agent, isSplit: isSplit)
             }
@@ -54,7 +55,8 @@ struct SubAgentsPill: View {
     }
 }
 
-/// A parent's sub-agents in list rows, working or waiting first, then the newest. Tapping one opens it.
+/// What a row holds (a parent's sub-agents, a workspace's other conversations) in list rows, working
+/// or waiting first, then the newest. Tapping one opens it.
 private struct SubAgentsSheet: View {
     let parent: AgentSummary
     let isSplit: Bool
@@ -65,7 +67,9 @@ private struct SubAgentsSheet: View {
     @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 64
 
     var body: some View {
-        let children = store.subAgents.children(of: parent)
+        let family = store.folded
+        let children = family.children(of: parent)
+        let noun = family.rollup(of: parent)?.isWorkspace == true ? "同工作区" : "子任务"
         NavigationStack {
             TimelineView(.everyMinute) { context in
                 List(children, id: \.key) { child in
@@ -85,7 +89,7 @@ private struct SubAgentsSheet: View {
                     if children.isEmpty { ContentUnavailableView("没有子任务", systemImage: "arrow.triangle.branch") }
                 }
             }
-            .navigationTitle("子任务（\(children.count)）")
+            .navigationTitle("\(noun)（\(children.count)）")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }

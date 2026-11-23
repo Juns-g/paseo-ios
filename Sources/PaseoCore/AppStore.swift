@@ -406,6 +406,13 @@ public final class AppStore {
     /// Who started whom, among the loaded conversations of every enabled host (build once per view update).
     public var subAgents: SubAgentFamily { SubAgentFamily(allAgents) }
 
+    /// What each row of the plain list holds (sub-agents, and the rest of its workspace), hidden
+    /// conversations left out as the list leaves them, for a conversation's list of what it holds.
+    public var folded: SubAgentFamily {
+        let hidden = hiddenKeys
+        return ListArrangement.family(allAgents, options: ListOptions(hiddenAgents: hidden.agents, hiddenProjects: hidden.projects))
+    }
+
     /// Archived conversations from the hosts that have loaded them; nil until one has.
     public var archivedAgents: [AgentSummary]? {
         let loaded = enabledSessions.compactMap(\.archived)

@@ -69,18 +69,17 @@ public enum ListArrangement {
     /// section. Every section, pinned included, follows the chosen sort, so times read in
     /// order. The archived filter has no pinned section. Agents from several hosts merge into
     /// one list; `pinnedAt` is keyed by `AgentSummary.pinKey` (the host-scoped workspace id).
-    /// Sub-agents fold under their parent (see `folding`), so counts are of top-level rows.
+    /// Sub-agents fold under their parent, and a workspace's conversations under its newest (see
+    /// `family`), so counts are of top-level rows.
     public static func sections(_ agents: some Collection<AgentSummary>, pinnedAt: [String: Double], options: ListOptions) -> [ListSection] {
         let query = options.query.trimmingCharacters(in: .whitespaces)
-        let matching = agents.filter { agent in
-            !options.hiddenAgents.contains(agent.key)
-                && !options.hiddenProjects.contains(agent.scopedProjectKey)
-                && (options.host == nil || agent.hostID == options.host)
-                && matches(agent, options.filter)
-                && (options.provider == nil || agent.provider == options.provider)
+        let listed = agents.filter { isListed($0, options) }
+        let family = family(of: listed, options: options)
+        let visible = listed.filter { agent in
+            matches(agent, options.filter)
                 && (query.isEmpty || matches(agent, query: query))
+                && (!folds(options) || family.holder(of: agent) == nil)
         }
-        let visible = folding(matching, options: options, query: query)
         var sections: [ListSection] = []
         var ordered = visible.sorted(by: comparator(options.sort))
         if options.filter != .archived {
@@ -128,17 +127,31 @@ public enum ListArrangement {
         return sections
     }
 
-    /// The plain list (no search, no filter) leaves out a sub-agent whose parent is itself one of its
-    /// rows; the parent's conversation lists it. Searching and filtering show matching children as
-    /// rows of their own, so a child that works or waits is never buried. A child whose parent isn't
-    /// there (archived, past the listed pages, hidden or filtered out) stays a row too.
-    private static func folding(_ agents: [AgentSummary], options: ListOptions, query: String) -> [AgentSummary] {
-        guard options.filter == .all, query.isEmpty else { return agents }
-        let shown = Set(agents.map(\.key))
-        return agents.filter { agent in
-            guard let parent = SubAgentFamily.parentKey(of: agent), parent != agent.key else { return true }
-            return !shown.contains(parent)
-        }
+    /// Who holds whom among the conversations a list shows, for its rows' roll-ups. The plain list (no
+    /// search, no filter) leaves out a sub-agent whose parent is itself one of its rows, and (without a
+    /// provider filter either) a conversation whose workspace has a newer one there; that row's
+    /// conversation lists them.
+    /// Searching and filtering show matching members as rows of their own, so one that works or waits
+    /// is never buried. A child whose parent isn't there (archived, past the listed pages, hidden or
+    /// filtered out) stays a row too.
+    public static func family(_ agents: some Collection<AgentSummary>, options: ListOptions) -> SubAgentFamily {
+        family(of: agents.filter { isListed($0, options) }, options: options)
+    }
+
+    private static func family(of listed: [AgentSummary], options: ListOptions) -> SubAgentFamily {
+        SubAgentFamily(listed, foldsWorkspaces: folds(options) && options.provider == nil)
+    }
+
+    private static func folds(_ options: ListOptions) -> Bool {
+        options.filter == .all && options.query.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// Not hidden on this device, and on the chosen host and provider.
+    private static func isListed(_ agent: AgentSummary, _ options: ListOptions) -> Bool {
+        !options.hiddenAgents.contains(agent.key)
+            && !options.hiddenProjects.contains(agent.scopedProjectKey)
+            && (options.host == nil || agent.hostID == options.host)
+            && (options.provider == nil || agent.provider == options.provider)
     }
 
     /// Working now or waiting for the user: Monocode's "live" sessions.
