@@ -19,6 +19,8 @@ public final class HostSession {
     public private(set) var pinnedAt: [String: Double] = [:]
     /// Archived agents, fetched on demand; nil until loaded.
     public private(set) var archived: [AgentSummary]?
+    /// Archived conversations standing in for pinned workspaces with nothing live listed, by id.
+    public private(set) var pinnedArchived: [String: AgentSummary] = [:]
     public private(set) var coldStart: ColdStart?
     public private(set) var latencyMs: Int?
     public private(set) var local: LocalLists
@@ -102,6 +104,7 @@ public final class HostSession {
     /// Shows the cached list right away, then connects.
     func start() {
         setAgents(cache.loadAgents())
+        pinnedAt = cache.loadPins()
         connect()
     }
 
@@ -117,6 +120,7 @@ public final class HostSession {
     func persist() {
         guard agentsAreLive || !agents.isEmpty else { return }
         cache.saveAgents(Array(agents.values))
+        cache.savePins(pinnedAt)
         for model in timelines.values where model.isLive {
             cache.saveTimeline(model.buffer, agentId: model.agentId)
         }
@@ -276,12 +280,22 @@ public final class HostSession {
         if coldStart == nil, let started = bridgeStartedAt {
             coldStart = ColdStart(transport: info.transport, connectedMs: started.elapsedMs, firstListMs: nil)
         }
-        try await bridge.listAgents()
-        for agentId in openAgents {
-            _ = try? await bridge.openTimeline(agentId: agentId)
+        // Pins, and workspace titles as they change (a rename elsewhere, a generated title). Started
+        // alongside the list: over a relay each page takes seconds, and pins arrive page by page.
+        let pinsTask = Task { [weak self] in
+            do { try await bridge.listPins() } catch { self?.record("warn", "工作区列表加载失败：\(error.localizedDescription)") }
         }
-        // Pins, and workspace titles as they change (a rename elsewhere, a generated title).
-        do { try await bridge.listPins() } catch { record("warn", "工作区列表加载失败：\(error.localizedDescription)") }
+        do {
+            try await bridge.listAgents()
+            for agentId in openAgents {
+                _ = try? await bridge.openTimeline(agentId: agentId)
+            }
+        } catch {
+            pinsTask.cancel()
+            throw error
+        }
+        await pinsTask.value
+        Task { await loadPinnedAgents(bridge) }
         latencyMs = try? await bridge.ping()
     }
 
@@ -416,15 +430,16 @@ public final class HostSession {
             var pruned = false
             for agent in upserts where seen.prune(agent) { pruned = true }
             var removed = removals
+            // The first page arrives as upserts; the complete list follows as the reset.
+            agentsAreLive = true
+            if let started = bridgeStartedAt, coldStart?.firstListMs == nil {
+                coldStart?.firstListMs = started.elapsedMs
+            }
             if reset {
                 let ids = Set(upserts.map(\.id))
                 removed = agents.keys.filter { !ids.contains($0) }
                 if seen.keep(ids) { pruned = true }
                 setAgents(upserts)
-                agentsAreLive = true
-                if let started = bridgeStartedAt, coldStart?.firstListMs == nil {
-                    coldStart?.firstListMs = started.elapsedMs
-                }
             } else {
                 for agent in upserts { apply(agent) }
                 for id in removals { agents[id] = nil }
@@ -436,6 +451,7 @@ public final class HostSession {
         case .pins(let reset, let pins):
             if reset { pinnedAt = [:] }
             for (workspaceId, at) in pins { pinnedAt[workspaceId] = at }
+            scheduleAgentsSave()
         case .timeline(let agentId, let epoch, let reset, let rows, let hasOlder):
             guard let model = timelines[agentId] else { return }
             if reset {
@@ -508,6 +524,7 @@ public final class HostSession {
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled else { return }
             cache.saveAgents(Array(agents.values))
+            cache.savePins(pinnedAt)
         }
     }
 
@@ -525,6 +542,29 @@ public final class HostSession {
 
     public func isPinned(_ agent: AgentSummary) -> Bool {
         agent.workspaceId.map { pinnedAt[$0] != nil } ?? false
+    }
+
+    /// Pinned workspaces with no live conversation listed (past the listed pages, or only archived
+    /// ones) still get a row, as in the official sidebar: their newest conversation, fetched once
+    /// both lists are in. A live one joins the list; an archived one stands in.
+    private func loadPinnedAgents(_ bridge: PaseoBridge) async {
+        let listed = Set(agents.values.compactMap(\.workspaceId))
+        let missing = pinnedAt.keys.filter { !listed.contains($0) }
+        guard !missing.isEmpty else { return }
+        do {
+            let found = try await bridge.pinnedAgents(workspaceIds: missing)
+            for agent in found where !agent.isArchived { apply(agent) }
+            pinnedArchived = Dictionary(found.filter(\.isArchived).map { ($0.id, stamped($0)) }, uniquingKeysWith: { $1 })
+        } catch {
+            record("warn", "置顶工作区的对话加载失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// Stand-ins still needed: pinned, and their workspace has no live conversation listed.
+    public var pinnedStandIns: [AgentSummary] {
+        guard !pinnedArchived.isEmpty else { return [] }
+        let listed = Set(agents.values.compactMap(\.workspaceId))
+        return pinnedArchived.values.filter { isPinned($0) && !listed.contains($0.workspaceId ?? "") }
     }
 
     public func loadArchived() async {

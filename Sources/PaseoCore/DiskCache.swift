@@ -39,6 +39,15 @@ public struct DiskCache: Sendable {
         write(agents, "agents.json")
     }
 
+    /// workspaceId → pinnedAt (ms).
+    public func loadPins() -> [String: Double] {
+        read([String: Double].self, "pins.json") ?? [:]
+    }
+
+    public func savePins(_ pins: [String: Double]) {
+        write(pins, "pins.json")
+    }
+
     public func loadTimeline(agentId: String) -> TimelineBuffer? {
         read(TimelineBuffer.self, "timelines/\(fileName(agentId)).json")
     }

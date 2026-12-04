@@ -152,7 +152,7 @@ struct ConversationListView: View {
     }
 
     private var listSource: [AgentSummary] {
-        filter == .archived ? store.archivedAgents ?? [] : store.allAgents
+        filter == .archived ? store.archivedAgents ?? [] : store.allAgents + store.pinnedStandIns
     }
 
     /// The filtered host, while it is still enabled.

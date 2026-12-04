@@ -84,8 +84,9 @@ let bridge = PaseoBridge(
             agentList.value = upserts
             if firstListAt.value == nil { firstListAt.value = .now }
         case .agents(false, let upserts, _) where watchedAgent.value == nil:
-            // Remaining directory pages while listing.
+            // Directory pages while listing; the complete list follows as the reset.
             agentList.value += upserts
+            if firstListAt.value == nil { firstListAt.value = .now }
         case .agents(false, let upserts, let removals):
             counter.add("agentBatches")
             counter.add("agentUpserts", upserts.count)

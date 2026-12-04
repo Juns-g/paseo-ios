@@ -14,6 +14,9 @@ const TIMELINE_PAGE = 60;
 const DIRECTORY_PAGE = 200;
 const DIRECTORY_MAX_PAGES = 5;
 const ARCHIVED_MAX_PAGES = 20;
+/** Looking up a pinned workspace's conversation walks its project newest first, this far. */
+const PINNED_PAGE = 50;
+const PINNED_MAX_PAGES = 4;
 const TIMELINE_FLUSH_MS = 100;
 const DIRECTORY_FLUSH_MS = 250;
 const TOOL_DETAIL_LIMIT = 4000;
@@ -355,6 +358,8 @@ let directoryTimer: number | null = null;
 let workspaceDirectory: any = null;
 /** workspaceId → pinnedAt (ms) for pinned workspaces only. */
 const pins = new Map<string, number>();
+/** Pinned workspace id → its project key, for `pinnedAgents`. */
+const pinProjects = new Map<string, string>();
 const timelines = new Map<string, Timeline>();
 
 function requireClient(): DaemonClient {
@@ -508,6 +513,7 @@ async function disconnect() {
   directory = null;
   workspaceDirectory = null;
   pins.clear();
+  pinProjects.clear();
   // A dead route (the reason for a switch) may never answer; don't hold the new one up.
   await Promise.race([Promise.allSettled(releases), new Promise((done) => setTimeout(done, 1500))]);
   projects.clear();
@@ -541,10 +547,13 @@ async function listAgents() {
       if (p.kind === "upsert") {
         if (p.project) projects.set(id, p.project);
         removedAgents.delete(id);
-        pendingAgents.set(id, summarize({ agent: p.agent, project: projects.get(id) }));
+        const agent = summarize({ agent: p.agent, project: projects.get(id) });
+        pendingAgents.set(id, agent);
+        if (!p.agent.internal) listing?.set(id, agent);
       } else {
         pendingAgents.delete(id);
         removedAgents.add(id);
+        listing?.delete(id);
       }
       directoryTimer ??= setTimeout(flushDirectory, DIRECTORY_FLUSH_MS) as any;
     },
@@ -555,26 +564,38 @@ async function listAgents() {
 
 /** Agents with a live update since the current listing began; later pages must not overwrite them. */
 const liveUpdated = new Set<string>();
+/** The listing being paged in, with live updates applied; becomes the snapshot once complete. */
+let listing: Map<string, any> | null = null;
 
 /**
- * Emits the first page as the snapshot right away (first paint over a slow relay needs
- * one page), then each further page as upserts. State travels only on the ordered
- * event channel, so a later live update is never overtaken by an older snapshot.
+ * Emits each page as upserts as it arrives (first paint over a slow relay needs one page),
+ * then the complete list as the snapshot. Nothing leaves before that: a first-page snapshot
+ * cut the shown (and cached) list to one page whenever paging never finished (the app
+ * suspended or the relay dropped mid-way). State travels only on the ordered event channel,
+ * so a later live update is never overtaken by an older snapshot.
  */
 async function publishDirectory(c: DaemonClient, query: object, first: any) {
   liveUpdated.clear();
+  const mine = new Map<string, any>();
+  listing = mine;
   const shape = (entries: Entry[]) => {
     for (const e of entries) projects.set(e.agent.id, e.project);
-    return entries.filter((e) => !e.agent.internal && !liveUpdated.has(e.agent.id)).map(summarize);
+    const fresh = entries.filter((e) => !e.agent.internal && !liveUpdated.has(e.agent.id)).map(summarize);
+    for (const agent of fresh) mine.set(agent.id, agent);
+    return fresh;
   };
   let count = first.entries.length;
-  emit({ type: "agents", reset: true, upserts: shape(first.entries), removals: [] });
+  emit({ type: "agents", reset: false, upserts: shape(first.entries), removals: [] });
   let page = first;
   for (let n = 1; n < DIRECTORY_MAX_PAGES && page.pageInfo?.hasMore && page.pageInfo.nextCursor; n++) {
     page = await c.fetchAgents({ ...query, page: { limit: DIRECTORY_PAGE, cursor: page.pageInfo.nextCursor } } as any);
     count += page.entries.length;
     emit({ type: "agents", reset: false, upserts: shape(page.entries), removals: [] });
   }
+  // A newer listing (re-snapshot) took over: its own snapshot follows.
+  if (listing !== mine) return count;
+  listing = null;
+  emit({ type: "agents", reset: true, upserts: [...mine.values()], removals: [] });
   return count;
 }
 
@@ -619,7 +640,10 @@ async function listPins() {
       const id = p.kind === "upsert" ? p.workspace.id : p.id;
       live.add(id);
       const pinnedAt = p.kind === "upsert" ? stamp(p.workspace.pinnedAt) : null;
-      if (p.kind === "upsert") applyWorkspaceName(id, p.workspace.name);
+      if (p.kind === "upsert") {
+        applyWorkspaceName(id, p.workspace.name);
+        rememberPinProject(p.workspace);
+      }
       if (setPin(id, pinnedAt)) emit({ type: "pins", reset: false, pins: { [id]: pinnedAt } });
     },
   });
@@ -630,8 +654,21 @@ async function listPins() {
   async function publishPins(c: DaemonClient, query: any, first: any, live: Set<string>) {
     live.clear();
     const paged = new Map<string, number>();
+    // Each page's pins go out as soon as it arrives (relay pages take seconds each); nothing is
+    // removed until the final reconcile below, so earlier values (cache, last session) stay up.
     const take = (entries: any[]) => {
-      for (const w of entries) if (w.pinnedAt) paged.set(w.id, stamp(w.pinnedAt) ?? 0);
+      const fresh: Record<string, number> = {};
+      for (const w of entries) {
+        if (!w.pinnedAt) continue;
+        rememberPinProject(w);
+        const at = stamp(w.pinnedAt) ?? 0;
+        paged.set(w.id, at);
+        if (!live.has(w.id) && pins.get(w.id) !== at) {
+          pins.set(w.id, at);
+          fresh[w.id] = at;
+        }
+      }
+      if (Object.keys(fresh).length) emit({ type: "pins", reset: false, pins: fresh });
     };
     take(first.entries);
     let page = first;
@@ -644,6 +681,48 @@ async function listPins() {
     for (const [id, at] of paged) if (!live.has(id)) pins.set(id, at);
     emit({ type: "pins", reset: true, pins: Object.fromEntries(pins) });
   }
+}
+
+function rememberPinProject(w: any) {
+  const key = w.project?.projectKey ?? w.projectId;
+  if (w.pinnedAt && key) pinProjects.set(w.id, key);
+}
+
+/**
+ * The newest conversation (archived too) of each pinned workspace the listed pages lack: past
+ * them, or with only archived ones. The daemon filters agents by project, not workspace, so
+ * each project is walked newest first, a few small pages at most, all projects at once.
+ */
+async function pinnedAgents({ workspaceIds }: { workspaceIds: string[] }) {
+  const c = requireClient();
+  const byProject = new Map<string, Set<string>>();
+  for (const id of workspaceIds) {
+    const key = pinProjects.get(id);
+    if (!key) continue;
+    if (!byProject.has(key)) byProject.set(key, new Set());
+    byProject.get(key)!.add(id);
+  }
+  const agents: any[] = [];
+  await Promise.all(
+    [...byProject].map(async ([key, wanted]) => {
+      let cursor: string | undefined;
+      for (let n = 0; n < PINNED_MAX_PAGES && wanted.size; n++) {
+        const page: any = await c.fetchAgents({
+          filter: { projectKeys: [key], includeArchived: true },
+          sort: [{ key: "updated_at", direction: "desc" }],
+          page: { limit: PINNED_PAGE, ...(cursor ? { cursor } : {}) },
+        } as any);
+        for (const e of page.entries) {
+          if (e.agent.internal || !wanted.delete(e.agent.workspaceId)) continue;
+          projects.set(e.agent.id, e.project);
+          agents.push(summarize(e));
+        }
+        if (!page.pageInfo?.hasMore || !page.pageInfo.nextCursor) break;
+        cursor = page.pageInfo.nextCursor;
+      }
+    }),
+  );
+  return { agents };
 }
 
 /** Archived agents are outside the live directory; fetched on demand. */
@@ -1040,6 +1119,7 @@ const methods: Record<string, (args: any) => Promise<unknown>> = {
   closeTimeline,
   listPins,
   listArchived,
+  pinnedAgents,
   sendMessage,
   cancelAgent,
   respondToPermission,

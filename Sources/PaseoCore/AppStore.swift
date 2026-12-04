@@ -413,6 +413,9 @@ public final class AppStore {
         return ListArrangement.family(allAgents, options: ListOptions(hiddenAgents: hidden.agents, hiddenProjects: hidden.projects))
     }
 
+    /// Archived conversations shown for pinned workspaces with nothing live listed (see `HostSession.pinnedStandIns`).
+    public var pinnedStandIns: [AgentSummary] { enabledSessions.flatMap(\.pinnedStandIns) }
+
     /// Archived conversations from the hosts that have loaded them; nil until one has.
     public var archivedAgents: [AgentSummary]? {
         let loaded = enabledSessions.compactMap(\.archived)
@@ -462,6 +465,7 @@ public final class AppStore {
     public func agent(_ ref: AgentRef) -> AgentSummary? {
         guard let session = sessions[ref.hostID] else { return nil }
         return session.agents[ref.agentId] ?? session.archived?.first { $0.id == ref.agentId }
+            ?? session.pinnedArchived[ref.agentId]
     }
 
     /// The live agent on any enabled host (DEBUG launch arguments name agents by id alone).

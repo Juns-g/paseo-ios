@@ -132,6 +132,12 @@ public final class PaseoBridge: @unchecked Sendable {
         return reply.count
     }
 
+    /// The newest conversation (possibly archived) of each of these pinned workspaces, where found.
+    public func pinnedAgents(workspaceIds: [String]) async throws -> [AgentSummary] {
+        let reply: AgentsReply = try await request("pinnedAgents", ["workspaceIds": workspaceIds])
+        return reply.agents
+    }
+
     public func listArchived() async throws -> [AgentSummary] {
         let reply: AgentsReply = try await request("listArchived", [String: String]())
         return reply.agents
