@@ -532,6 +532,26 @@ public final class AppStore {
         AgentRef(hostID: hostID, agentId: try await route(hostID).createConversation(launch))
     }
 
+    /// The host offers joining a workspace or starting in a worktree (`workspaceMultiplicity`).
+    public func canChooseWorkspace(on hostID: UUID) -> Bool { sessions[hostID]?.server?.canWorkspaces == true }
+
+    public func workspaceChoices(on hostID: UUID, projectId: String) async throws -> [WorkspaceOption] {
+        try await route(hostID).workspaceChoices(projectId: projectId)
+    }
+
+    public func worktreeOptions(on hostID: UUID, cwd: String) async throws -> WorktreeOptions {
+        try await route(hostID).worktreeOptions(cwd: cwd)
+    }
+
+    /// Read only: the conversation's checkout and its changes.
+    public func checkoutStatus(of ref: AgentRef, cwd: String) async throws -> CheckoutStatus {
+        try await route(ref).checkoutStatus(cwd: cwd)
+    }
+
+    public func checkoutDiff(of ref: AgentRef, cwd: String, mode: DiffMode) async throws -> CheckoutDiff {
+        try await route(ref).checkoutDiff(cwd: cwd, mode: mode)
+    }
+
     private func route(_ hostID: UUID) throws -> HostSession {
         guard let session = sessions[hostID] else { throw BridgeError.runtime("这台主机未启用") }
         return session
@@ -539,10 +559,11 @@ public final class AppStore {
 
     // MARK: - Actions, each on the conversation's own host
 
-    public func send(_ text: String, to ref: AgentRef, steer: Bool, messageId: String = UUID().uuidString) async throws {
+    public func send(_ text: String, to ref: AgentRef, steer: Bool, messageId: String = UUID().uuidString,
+                     images: [OutgoingImage] = []) async throws {
         let session = try route(ref)
         sentAt[ref] = .now
-        try await session.send(text, to: ref.agentId, steer: steer, messageId: messageId)
+        try await session.send(text, to: ref.agentId, steer: steer, messageId: messageId, images: images)
     }
 
     // MARK: - Sending while a turn runs
@@ -557,17 +578,37 @@ public final class AppStore {
 
     /// The composer's send: steer, interrupt or queue as the setting says (or its alternate, the
     /// long press). A steer goes ahead of anything already queued.
-    public func submit(_ text: String, to ref: AgentRef, behavior: SendBehavior, alternate: Bool = false) async throws -> SubmitResult {
+    /// Images are never queued on the phone (the queue holds text): with images a queue decision
+    /// steers instead. `messageId` is the send's identity, reused when the same send is retried.
+    public func submit(_ text: String, to ref: AgentRef, behavior: SendBehavior, alternate: Bool = false,
+                       images: [OutgoingImage] = [], messageId: String = UUID().uuidString) async throws -> SubmitResult {
+        try await submit(text, to: ref, decision: decide(ref, behavior: behavior, alternate: alternate),
+                         images: images, messageId: messageId)
+    }
+
+    /// What the composer's send does right now (steer, interrupt or queue). A retry of the same send
+    /// reuses the decision made the first time instead of deciding again.
+    public func decide(_ ref: AgentRef, behavior: SendBehavior, alternate: Bool = false) -> SendBehavior.Decision {
+        let agent = agent(ref)
+        return behavior.decide(isRunning: agent?.isRunning ?? false,
+                               hasPendingPermission: !(agent?.pendingPermissions.isEmpty ?? true), alternate: alternate)
+    }
+
+    public func submit(_ text: String, to ref: AgentRef, decision: SendBehavior.Decision,
+                       images: [OutgoingImage] = [], messageId: String) async throws -> SubmitResult {
         let agent = agent(ref)
         let isRunning = agent?.isRunning ?? false
-        switch behavior.decide(isRunning: isRunning, hasPendingPermission: !(agent?.pendingPermissions.isEmpty ?? true), alternate: alternate) {
+        switch decision {
+        case .queue where !images.isEmpty:
+            try await send(text, to: ref, steer: true, messageId: messageId, images: images)
+            return isRunning ? .steered : .sent
         case .queue:
             queues[ref, default: FollowUpQueue()].enqueue(text)
             // The turn may have ended a moment ago.
             if agent?.isRunning == false { drain(ref) }
             return .queued
         case .send(let steer):
-            try await send(text, to: ref, steer: steer)
+            try await send(text, to: ref, steer: steer, messageId: messageId, images: images)
             return isRunning && steer ? .steered : .sent
         }
     }

@@ -655,6 +655,22 @@ public final class HostSession {
         try await connectedBridge().providers(cwd: cwd)
     }
 
+    public func workspaceChoices(projectId: String) async throws -> [WorkspaceOption] {
+        try await connectedBridge().workspaceChoices(projectId: projectId)
+    }
+
+    public func worktreeOptions(cwd: String) async throws -> WorktreeOptions {
+        try await connectedBridge().worktreeOptions(cwd: cwd)
+    }
+
+    public func checkoutStatus(cwd: String) async throws -> CheckoutStatus {
+        try await connectedBridge().checkoutStatus(cwd: cwd)
+    }
+
+    public func checkoutDiff(cwd: String, mode: DiffMode) async throws -> CheckoutDiff {
+        try await connectedBridge().checkoutDiff(cwd: cwd, mode: mode)
+    }
+
     /// Returns the new agent's id.
     func createConversation(_ launch: LaunchRequest) async throws -> String {
         try await mutatingBridge().createConversation(launch)
@@ -662,8 +678,8 @@ public final class HostSession {
 
     // MARK: - Actions
 
-    func send(_ text: String, to agentId: String, steer: Bool, messageId: String) async throws {
-        try await mutatingBridge().sendMessage(agentId: agentId, text: text, steer: steer, messageId: messageId)
+    func send(_ text: String, to agentId: String, steer: Bool, messageId: String, images: [OutgoingImage] = []) async throws {
+        try await mutatingBridge().sendMessage(agentId: agentId, text: text, steer: steer, messageId: messageId, images: images)
     }
 
     func cancel(_ agentId: String) async throws {

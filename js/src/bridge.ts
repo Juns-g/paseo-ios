@@ -397,6 +397,16 @@ function makeClient({ target, clientId, appVersion, reconnect }: ClientOptions) 
   return { client: next as DaemonClient, transport: offer ? "relay" : "direct" };
 }
 
+/**
+ * COMPAT(workspaceMultiplicity, creationLifecycle): as the official app's new-workspace screen, several
+ * workspaces per project (join one, or cut a worktree) need daemon >= v0.1.97. And only with
+ * `creationLifecycle` (v0.8.0) does the SDK keep the idempotency key on a create that carries a prompt
+ * (creation/index.js `legacyAgent` strips it), so without it a retry after a lost ack makes a second agent.
+ */
+function canChooseWorkspace(features: any) {
+  return features?.workspaceMultiplicity === true && features?.creationLifecycle === true;
+}
+
 function describe(next: DaemonClient, transport: string, connectMs: number | null) {
   const info: any = next.getLastServerInfoMessage();
   const features = info?.features ?? {};
@@ -407,6 +417,7 @@ function describe(next: DaemonClient, transport: string, connectMs: number | nul
     sdkVersion: __SDK_VERSION__,
     canPin: features.workspacePinning === true,
     canMarkUnread: features.workspaceMarkUnread === true,
+    canWorkspaces: canChooseWorkspace(features),
     connectMs,
   };
 }
@@ -916,10 +927,17 @@ async function closeTimeline({ agentId }: { agentId: string }) {
 
 // ---------------------------------------------------------------- actions
 
-async function sendMessage({ agentId, text, steer, messageId }: { agentId: string; text: string; steer?: boolean; messageId?: string }) {
+async function sendMessage({ agentId, text, steer, messageId, images }: {
+  agentId: string;
+  text: string;
+  steer?: boolean;
+  messageId?: string;
+  images?: Array<{ data: string; mimeType: string }>;
+}) {
   const result = await requireClient().sendAgentMessage(agentId, text, {
     messageId: messageId || crypto.randomUUID(),
     activeTurnBehavior: steer ? "steer" : "interrupt",
+    ...(images?.length ? { images } : {}),
   } as any);
   return { queued: result?.deliveryStatus === "queued" };
 }
@@ -1033,7 +1051,96 @@ async function providers({ cwd }: { cwd?: string }) {
   };
 }
 
-/** Same request the official app makes: a workspace on the project directory plus its first agent. */
+// ---------------------------------------------------------------- workspace choice
+// Adapted from monocode-native/crates/monocode-gpui/paseo-prototype/host-adapter.mjs (`workspaceChoices`,
+// `create`) and worktrees.mjs (`validateWorktreeSpec`, `listProjectWorktrees`) (MIT, Copyright (c) 2026
+// Nick and contributors); request shapes from the official app's screens/new-workspace-screen.tsx
+// (Apache-2.0).
+
+const WORKSPACE_CHOICE_LIMIT = 20;
+const MAX_BRANCH_SUGGESTIONS = 30;
+const BRANCH_RE = /^(?!\/)(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)(?!.*[\s~^:?*\[\\])(?!.*\/$)(?!.*\.$)(?!.*\.lock$).{1,128}$/;
+
+function normalizePath(value: string) {
+  return String(value ?? "").replace(/\/+$/, "") || "/";
+}
+
+/** Live workspaces of one project, newest activity first (each chat usually has its own). */
+async function fetchWorkspaceChoices(projectId: string, limit = WORKSPACE_CHOICE_LIMIT) {
+  const page: any = await requireClient().fetchWorkspaces({
+    filter: { projectId },
+    sort: [{ key: "activity_at", direction: "desc" }],
+    page: { limit: 100 },
+  } as any);
+  const choices = (page.entries ?? [])
+    .filter((w: any) => w.projectId === projectId && !w.archivingAt && !w.archivedAt && !w.internal)
+    .map((w: any) => ({
+      id: w.id as string,
+      title: (w.title || w.name || w.id) as string,
+      cwd: (w.workspaceDirectory || w.projectRootPath) as string,
+      kind: w.workspaceKind as string,
+      branch: (w.gitRuntime?.currentBranch ?? null) as string | null,
+      activityAt: stamp(w.activityAt ?? w.createdAt),
+    }));
+  choices.sort((a: any, b: any) => (b.activityAt ?? 0) - (a.activityAt ?? 0) || a.id.localeCompare(b.id));
+  return choices.slice(0, limit);
+}
+
+async function workspaceChoices({ projectId }: { projectId: string }) {
+  return { workspaces: await fetchWorkspaceChoices(projectId) };
+}
+
+/** What a new conversation can start in: the checkout, its Paseo worktrees and branches to cut from. */
+async function worktreeOptions({ cwd }: { cwd: string }) {
+  const c = requireClient();
+  const [status, worktrees, branches] = await Promise.allSettled([
+    c.getCheckoutStatus(cwd),
+    c.getPaseoWorktreeList({ cwd }),
+    c.getBranchSuggestions({ cwd, limit: MAX_BRANCH_SUGGESTIONS }),
+  ]);
+  const s: any = status.status === "fulfilled" ? status.value : null;
+  const w: any = worktrees.status === "fulfilled" ? worktrees.value : null;
+  const b: any = branches.status === "fulfilled" ? branches.value : null;
+  return {
+    isGit: s?.isGit === true,
+    currentBranch: s?.currentBranch ?? null,
+    baseRef: s?.baseRef ?? null,
+    worktrees: (w?.worktrees ?? []).map((x: any) => ({
+      path: x.worktreePath,
+      branchName: x.branchName ?? null,
+      createdAt: stamp(x.createdAt),
+    })),
+    branches: (b?.branches ?? []).slice(0, MAX_BRANCH_SUGGESTIONS),
+  };
+}
+
+type WorkspaceChoice =
+  | { kind: "workspace"; workspaceId: string }
+  | { kind: "existingWorktree"; path: string }
+  | { kind: "newWorktree"; branchName?: string; baseBranch?: string };
+
+function validateWorktreeSpec(spec: { branchName?: string; baseBranch?: string }) {
+  const branchName = spec.branchName?.trim() || undefined;
+  const baseBranch = spec.baseBranch?.trim() || undefined;
+  if (branchName && !BRANCH_RE.test(branchName)) throw new Error("分支名称格式无效，请检查后重试。");
+  if (baseBranch && !BRANCH_RE.test(baseBranch)) throw new Error("基线分支名称格式无效，请检查后重试。");
+  return {
+    action: "branch-off" as const,
+    ...(branchName ? { branchName } : {}),
+    ...(baseBranch ? { baseBranch, refName: baseBranch } : {}),
+  };
+}
+
+/** A worktree slug from the send's idempotency key, so a retry names the same worktree. */
+function worktreeSlug(key: string) {
+  return `mobile-${key.replace(/[^a-zA-Z0-9]/g, "").slice(0, 10).toLowerCase()}`;
+}
+
+/**
+ * The official app's request: a workspace plus its first agent. `workspace` picks where it starts
+ * (absent: the project directory, as before). The idempotency key comes from the phone, once per
+ * send, so a retry of the same send never makes a second workspace, worktree or agent.
+ */
 async function createConversation(args: {
   projectId: string;
   path: string;
@@ -1042,27 +1149,138 @@ async function createConversation(args: {
   modeId?: string;
   thinkingOptionId?: string;
   prompt: string;
+  idempotencyKey?: string;
+  workspace?: WorkspaceChoice;
+  images?: Array<{ data: string; mimeType: string }>;
 }) {
-  const key = crypto.randomUUID();
-  const result: any = await requireClient().createWorkspace({
-    idempotencyKey: key,
-    source: { kind: "directory", path: args.path, projectId: args.projectId },
-    firstAgentContext: { prompt: args.prompt, attachments: [] },
-    agent: {
-      config: {
-        provider: args.provider,
-        cwd: args.path,
-        ...(args.model ? { model: args.model } : {}),
-        ...(args.modeId ? { modeId: args.modeId } : {}),
-        ...(args.thinkingOptionId ? { thinkingOptionId: args.thinkingOptionId } : {}),
-      },
+  const c = requireClient();
+  const key = args.idempotencyKey || crypto.randomUUID();
+  const choice = args.workspace;
+  if (choice && !["workspace", "existingWorktree", "newWorktree"].includes(choice.kind)) {
+    throw new Error("不支持的工作区选择");
+  }
+  if (choice && !canChooseWorkspace((c.getLastServerInfoMessage() as any)?.features)) {
+    throw new Error("该主机暂不支持所选工作区");
+  }
+  const NO_REPLAY = "守护进程的确认不完整或与所选工作区不一致，请刷新列表确认，不要重试";
+  const images = args.images?.length ? { images: args.images } : {};
+  const config = (cwd: string) => ({
+    provider: args.provider,
+    cwd,
+    ...(args.model ? { model: args.model } : {}),
+    ...(args.modeId ? { modeId: args.modeId } : {}),
+    ...(args.thinkingOptionId ? { thinkingOptionId: args.thinkingOptionId } : {}),
+  });
+
+  if (choice?.kind === "workspace") {
+    // Joining: the workspace must still be a live one of this project; never fall back to another.
+    const all = await fetchWorkspaceChoices(args.projectId, 100);
+    const selected = all.find((w: any) => w.id === choice.workspaceId);
+    if (!selected) throw new Error("所选工作区不存在或不属于当前项目；不会自动选择其他工作区。");
+    const agent: any = await c.createAgent({
+      workspaceId: selected.id,
+      config: config(selected.cwd),
       initialPrompt: args.prompt,
       clientMessageId: `${key}:initial-message`,
+      idempotencyKey: key,
+      ...images,
+    } as any);
+    if (!agent?.id || agent.workspaceId !== selected.id) throw new Error(NO_REPLAY);
+    return { agentId: agent.id };
+  }
+
+  let source: any;
+  let cwd = args.path;
+  if (choice?.kind === "existingWorktree") {
+    // The worktrees are listed for the project's root as the daemon knows it, never a path we were handed.
+    const projects: any = await c.listProjects();
+    const project = (projects?.projects ?? []).find((p: any) => p.projectId === args.projectId);
+    if (!project || normalizePath(project.projectRootPath) !== normalizePath(args.path)) {
+      throw new Error("项目目录与守护进程记录的不一致；不会新建会话。");
+    }
+    const listed: any = await c.getPaseoWorktreeList({ cwd: project.projectRootPath });
+    const target = normalizePath(choice.path);
+    const matched = (listed?.worktrees ?? []).find((w: any) => normalizePath(w.worktreePath) === target);
+    if (!matched) throw new Error("工作目录不属于该项目的 Paseo worktree；不会新建会话。");
+    cwd = matched.worktreePath;
+    source = { kind: "directory", path: cwd, projectId: args.projectId };
+  } else if (choice?.kind === "newWorktree") {
+    source = {
+      kind: "worktree",
+      cwd: args.path,
+      projectId: args.projectId,
+      worktreeSlug: worktreeSlug(key),
+      ...validateWorktreeSpec(choice),
+    };
+  } else {
+    source = { kind: "directory", path: args.path, projectId: args.projectId };
+  }
+
+  const result: any = await c.createWorkspace({
+    idempotencyKey: key,
+    source,
+    firstAgentContext: { prompt: args.prompt, attachments: [] },
+    agent: {
+      config: config(cwd),
+      initialPrompt: args.prompt,
+      clientMessageId: `${key}:initial-message`,
+      ...images,
     },
   } as any);
   if (result.error) throw new Error(result.error);
   if (!result.agent?.id) throw new Error("守护进程没有返回新会话");
+  if (choice) {
+    const w = result.workspace;
+    const dir = w?.workspaceDirectory ? normalizePath(w.workspaceDirectory) : null;
+    const ok =
+      !!w?.id &&
+      result.agent.workspaceId === w.id &&
+      (w.projectId == null || w.projectId === args.projectId) &&
+      (choice.kind !== "newWorktree" ||
+        (dir !== null && dir !== normalizePath(args.path) &&
+          (w.projectRootPath == null || dir !== normalizePath(w.projectRootPath)))) &&
+      (choice.kind !== "existingWorktree" || dir === normalizePath(cwd));
+    if (!ok) throw new Error(NO_REPLAY);
+  }
   return { agentId: result.agent.id };
+}
+
+// ---------------------------------------------------------------- changes (read only)
+
+async function checkoutStatus({ cwd }: { cwd: string }) {
+  const s: any = await requireClient().getCheckoutStatus(cwd);
+  return {
+    isGit: s?.isGit === true,
+    currentBranch: s?.currentBranch ?? null,
+    baseRef: s?.baseRef ?? null,
+    isDirty: s?.isDirty ?? null,
+    ahead: s?.aheadBehind?.ahead ?? null,
+    behind: s?.aheadBehind?.behind ?? null,
+    error: s?.error?.message ?? null,
+  };
+}
+
+async function checkoutDiff({ cwd, mode }: { cwd: string; mode: "uncommitted" | "base" }) {
+  const d: any = await requireClient().getCheckoutDiff(cwd, { mode });
+  if (d?.error) throw new Error(d.error.message ?? "无法读取改动");
+  return {
+    files: (d?.files ?? []).map((f: any) => ({
+      path: f.path,
+      oldPath: f.oldPath ?? null,
+      isNew: f.isNew === true,
+      isDeleted: f.isDeleted === true,
+      additions: f.additions ?? 0,
+      deletions: f.deletions ?? 0,
+      status: f.status ?? "ok",
+      hunks: (f.hunks ?? []).map((h: any) => ({
+        oldStart: h.oldStart,
+        oldCount: h.oldCount,
+        newStart: h.newStart,
+        newCount: h.newCount,
+        lines: (h.lines ?? []).map((l: any) => ({ type: l.type, content: l.content ?? "" })),
+      })),
+    })),
+  };
 }
 
 async function cancelAgent({ agentId }: { agentId: string }) {
@@ -1129,6 +1347,10 @@ const methods: Record<string, (args: any) => Promise<unknown>> = {
   launchOptions,
   providers,
   createConversation,
+  workspaceChoices,
+  worktreeOptions,
+  checkoutStatus,
+  checkoutDiff,
   ...agentActions,
 };
 

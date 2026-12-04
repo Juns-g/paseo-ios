@@ -407,6 +407,9 @@ public struct ServerInfo: Codable, Equatable, Sendable {
     /// The host supports `setWorkspacePinned` / `markWorkspaceUnread`.
     public var canPin: Bool
     public var canMarkUnread: Bool
+    /// The daemon advertises `workspaceMultiplicity` (v0.1.97+): a new conversation may join an
+    /// existing workspace or start in a worktree. Optional so older caches still decode.
+    public var canWorkspaces: Bool?
     /// How long this route took to connect (attempts and probes; nil once adopted).
     public var connectMs: Int?
 }
@@ -473,8 +476,15 @@ public struct LaunchRequest: Codable, Hashable, Sendable {
     public var modeId: String?
     public var thinkingOptionId: String?
     public var prompt: String
+    /// Where it starts; nil is the project directory (the request is then exactly as before).
+    public var workspace: WorkspaceChoice?
+    /// One per user send, reused when the same send is retried (see `SendIdentity`).
+    public var idempotencyKey: String?
+    public var images: [OutgoingImage]?
 
-    public init(project: ProjectInfo, provider: String, model: String?, modeId: String?, thinkingOptionId: String?, prompt: String) {
+    public init(project: ProjectInfo, provider: String, model: String?, modeId: String?, thinkingOptionId: String?,
+                prompt: String, workspace: WorkspaceChoice? = nil, idempotencyKey: String? = nil,
+                images: [OutgoingImage]? = nil) {
         projectId = project.id
         path = project.path
         self.provider = provider
@@ -482,6 +492,9 @@ public struct LaunchRequest: Codable, Hashable, Sendable {
         self.modeId = modeId
         self.thinkingOptionId = thinkingOptionId
         self.prompt = prompt
+        self.workspace = workspace
+        self.idempotencyKey = idempotencyKey
+        self.images = images?.isEmpty == true ? nil : images
     }
 }
 

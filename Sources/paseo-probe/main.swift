@@ -8,6 +8,7 @@
 //   $P --direct 127.0.0.1:6767 --transcript <agent id>   (native transcript cost, read-only)
 //   $P --direct 127.0.0.1:6767 --race-file <pairing-link file>   (route race, read-only)
 //   $P --pairing-env PASEO_PAIRING --images <title>   (Markdown images of one conversation, read-only)
+//   $P --direct 127.0.0.1:6767 --workspaces [project]   (workspace choices, worktrees, branches, diff counts; read-only)
 #if os(macOS)
 import Foundation
 import ImageIO
@@ -213,6 +214,40 @@ do {
     if let top = leads.max(by: { $0.1.count < $1.1.count }) { print("[\(label)] largest workspace: \(top.0.displayTitle.prefix(30)) holds \(top.1.count)") }
     let recent = rows.sorted { $0.updatedAt > $1.updatedAt }.prefix(30)
     print("[\(label)] 30 most recent rows: \(Set(recent.map(\.displayTitle)).count) distinct titles, \(recent.compactMap(\.pinKey).count - Set(recent.compactMap(\.pinKey)).count) repeated workspaces")
+
+    if arguments.contains("--workspaces") {
+        // Read-only: what the new-conversation workspace picker and the changes view would get for one
+        // project (named like the argument, else the project with the most conversations). Counts only.
+        let wanted = value(after: "--workspaces").flatMap { $0.hasPrefix("--") ? nil : $0.lowercased() }
+        print("[\(label)] canWorkspaces=\(info.canWorkspaces.map(String.init) ?? "nil") canPin=\(info.canPin)")
+        let options = try await bridge.launchOptions()
+        let busiest = Dictionary(grouping: agents, by: \.projectKey).mapValues(\.count)
+        let project = options.projects.first { p in wanted.map { p.name.lowercased().contains($0) } ?? false }
+            ?? options.projects.max { (busiest[$0.key ?? $0.path] ?? 0) < (busiest[$1.key ?? $1.path] ?? 0) }
+        guard let project else { print("[\(label)] no projects"); exit(1) }
+        print("[\(label)] projects=\(options.projects.count) chosen kind=\(project.kind) conversations=\(busiest[project.key ?? project.path] ?? 0)")
+        let started = ContinuousClock.now
+        let choices = try await bridge.workspaceChoices(projectId: project.id)
+        print("[\(label)] workspace choices=\(choices.count) kinds: \(histogram(choices.map(\.kind))) with branch=\(choices.filter { $0.branch != nil }.count) (\(ms(since: started)) ms)")
+        let wtStart = ContinuousClock.now
+        let wt = try await bridge.worktreeOptions(cwd: project.path)
+        print("[\(label)] isGit=\(wt.isGit) currentBranch=\(wt.currentBranch != nil) baseRef=\(wt.baseRef != nil) worktrees=\(wt.worktrees.count) branches=\(wt.branches.count) (\(ms(since: wtStart)) ms)")
+        let status = try await bridge.checkoutStatus(cwd: project.path)
+        print("[\(label)] checkout isGit=\(status.isGit) dirty=\(status.isDirty.map(String.init) ?? "nil") ahead=\(status.ahead ?? -1) behind=\(status.behind ?? -1)")
+        for mode in DiffMode.allCases where status.isGit {
+            let diffStart = ContinuousClock.now
+            do {
+                let diff = try await bridge.checkoutDiff(cwd: project.path, mode: mode)
+                let lines = diff.files.reduce(0) { $0 + $1.hunks.reduce(0) { $0 + $1.lines.count } }
+                print("[\(label)] diff \(mode.rawValue): files=\(diff.files.count) +\(diff.files.reduce(0) { $0 + $1.additions }) -\(diff.files.reduce(0) { $0 + $1.deletions }) lines=\(lines) statuses: \(histogram(diff.files.map(\.status))) (\(ms(since: diffStart)) ms)")
+            } catch {
+                print("[\(label)] diff \(mode.rawValue) failed: \(error.localizedDescription)")
+            }
+        }
+        try? await bridge.disconnect()
+        await bridge.shutdown()
+        exit(0)
+    }
 
     if let wanted = value(after: "--images") {
         // Read-only: the images of the conversation titled like `wanted`, through the app's

@@ -145,8 +145,9 @@ public final class PaseoBridge: @unchecked Sendable {
 
     /// `steer` adds the message to a running turn instead of interrupting it. The daemon keeps one
     /// receipt per `messageId`, so sending the same message again never duplicates it.
-    public func sendMessage(agentId: String, text: String, steer: Bool, messageId: String) async throws {
-        try await perform("sendMessage", SendArgs(agentId: agentId, text: text, steer: steer, messageId: messageId))
+    public func sendMessage(agentId: String, text: String, steer: Bool, messageId: String, images: [OutgoingImage] = []) async throws {
+        try await perform("sendMessage", SendArgs(agentId: agentId, text: text, steer: steer, messageId: messageId,
+                                                  images: images.isEmpty ? nil : images))
     }
 
     public func archiveAgent(_ agentId: String) async throws {
@@ -216,6 +217,25 @@ public final class PaseoBridge: @unchecked Sendable {
         return reply.agentId
     }
 
+    /// Live workspaces of a project, newest first (at most 20).
+    public func workspaceChoices(projectId: String) async throws -> [WorkspaceOption] {
+        let reply: WorkspacesReply = try await request("workspaceChoices", ["projectId": projectId])
+        return reply.workspaces
+    }
+
+    /// The checkout at `cwd`, its Paseo worktrees and branch suggestions (read only).
+    public func worktreeOptions(cwd: String) async throws -> WorktreeOptions {
+        try await request("worktreeOptions", ["cwd": cwd])
+    }
+
+    public func checkoutStatus(cwd: String) async throws -> CheckoutStatus {
+        try await request("checkoutStatus", ["cwd": cwd])
+    }
+
+    public func checkoutDiff(cwd: String, mode: DiffMode) async throws -> CheckoutDiff {
+        try await request("checkoutDiff", ["cwd": cwd, "mode": mode.rawValue])
+    }
+
     public func cancelAgent(agentId: String) async throws {
         try await perform("cancelAgent", ["agentId": agentId])
     }
@@ -239,7 +259,8 @@ public final class PaseoBridge: @unchecked Sendable {
     private struct ImageReply: Decodable { var mime: String; var size: Int; var base64: String }
     private struct SizeReply: Decodable { var size: Int? }
     private struct AttemptArgs: Encodable { var slot: String; var target: String; var clientId: String; var appVersion: String; var reconnect: Bool }
-    private struct SendArgs: Encodable { var agentId: String; var text: String; var steer: Bool; var messageId: String }
+    private struct SendArgs: Encodable { var agentId: String; var text: String; var steer: Bool; var messageId: String; var images: [OutgoingImage]? }
+    private struct WorkspacesReply: Decodable { var workspaces: [WorkspaceOption] }
     private struct RespondArgs: Encodable {
         var agentId: String
         var requestId: String

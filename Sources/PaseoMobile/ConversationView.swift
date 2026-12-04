@@ -12,6 +12,7 @@ struct ConversationView: View {
     /// This conversation's Markdown images, and the one open full screen.
     @State private var images = TranscriptImageLoader()
     @State private var viewing: Detail<String>?
+    @State private var showsChanges = false
     /// The composer panel's top edge in global coordinates; it moves with the keyboard.
     @State private var panelTop: CGFloat?
     /// The safe area in global coordinates: below the header and connection banner, and beside the
@@ -43,7 +44,10 @@ struct ConversationView: View {
         .toolbar {
             if let agent {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Menu("更多", systemImage: "ellipsis") { AgentMenuItems(agent: agent) }
+                    Menu("更多", systemImage: "ellipsis") {
+                        Button("改动", systemImage: "plusminus") { showsChanges = true }
+                        AgentMenuItems(agent: agent)
+                    }
                 }
             }
         }
@@ -61,6 +65,9 @@ struct ConversationView: View {
             }
         }
         .sheet(item: $errorDetail) { SessionErrorSheet(text: $0.value) }
+        .sheet(isPresented: $showsChanges) {
+            if let agent { NavigationStack { ChangesView(ref: ref, cwd: agent.cwd) } }
+        }
         .fullScreenCover(item: $viewing) { TranscriptImageViewer(source: $0.value, loader: images) }
         // Images asked for while the host was offline load once it's back.
         .onChange(of: store.sessions[ref.hostID]?.connection == .connected) { _, connected in
@@ -77,6 +84,7 @@ struct ConversationView: View {
             #if DEBUG
             TranscriptBench.shared.opened()
             #endif
+            LastPlaceStore.remember(ref)
             images.attach(store: store, ref: ref)
             model = store.timeline(for: ref)
             #if DEBUG

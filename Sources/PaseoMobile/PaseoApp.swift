@@ -30,6 +30,7 @@ struct PaseoApp: App {
                     store.autoReconnect = autoReconnect
                     applyLaunchArguments()
                     store.start()
+                    restoreLastPlace()
                 }
                 .onChange(of: autoReconnect) { store.autoReconnect = autoReconnect }
         }
@@ -41,6 +42,27 @@ struct PaseoApp: App {
             case .active: store.didBecomeActive()
             case .background: store.persist()
             default: break
+            }
+        }
+    }
+
+    /// Cold launch: reopen the conversation last opened (the most recent across hosts) once the list
+    /// has loaded it and it isn't archived. Gives up after a few seconds, or when the user went elsewhere.
+    private func restoreLastPlace() {
+        #if DEBUG
+        if UserDefaults.standard.string(forKey: "PaseoOpen") != nil { return }
+        #endif
+        guard let last = LastPlaceStore.latest(among: store.hosts.map(\.id)) else { return }
+        let ref = AgentRef(hostID: last.hostID, agentId: last.place.agentId)
+        Task {
+            for _ in 0..<12 {
+                guard router.path.isEmpty, !router.showsSettings, router.newConversation == nil else { return }
+                if let agent = store.agent(ref),
+                   last.place.isOpenable(lookup: { _ in (true, agent.isArchived) }) {
+                    router.open(ref)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(500))
             }
         }
     }

@@ -1,5 +1,6 @@
 // Adapted from monocode/mobile/src/features/sessions/EmptySession.tsx and
-// monocode/mobile/src/features/sessions/Composer.tsx (MIT, Copyright (c) 2026 Nick).
+// monocode/mobile/src/features/sessions/Composer.tsx (MIT, Copyright (c) 2026 Nick); the workspace choice is adapted from
+// monocode/mobile/src/features/workspace/WorkspaceMenu.tsx (MIT, Copyright (c) 2026 Nick and contributors).
 import PaseoCore
 import SwiftUI
 
@@ -37,6 +38,8 @@ struct NewConversationView: View {
     @State private var prompt = ""
     @State private var isCreating = false
     @State private var failure: String?
+    @State private var workspace = WorkspaceSelection()
+    @State private var sendIdentity = SendIdentity<LaunchRequest>()
 
     var body: some View {
         Group {
@@ -63,7 +66,8 @@ struct NewConversationView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("取消") { dismiss() }
+                // An in-flight create can't be abandoned and sent again under a fresh key.
+                Button("取消") { dismiss() }.disabled(isCreating)
             }
             if isCreating {
                 ToolbarItem(placement: .confirmationAction) {
@@ -181,6 +185,7 @@ struct NewConversationView: View {
                 .foregroundStyle(.secondary)
             }
             .accessibilityLabel("项目：\(project?.name ?? "未选择")")
+            WorkspacePicker(hostID: hostID, project: project, selection: $workspace)
             if let project {
                 Text(project.path)
                     .font(.caption.monospaced())
@@ -333,8 +338,15 @@ struct NewConversationView: View {
     private var model: ModelInfo? { provider?.models.first { $0.id == modelID } }
 
     private var canCreate: Bool {
-        connection == .connected && !isCreating && projectID != nil && provider != nil
+        connection == .connected && !isCreating && projectID != nil && provider != nil && workspaceSendable
             && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 当前目录 always sends; any other choice needs the host to support it (no silent fallback).
+    private var workspaceSendable: Bool {
+        guard workspace.mode != .directory else { return true }
+        guard let hostID, store.canChooseWorkspace(on: hostID) else { return false }
+        return workspace.isSendable
     }
 
     /// A picker binding that switches the scene to 自定义 when the user changes it.
@@ -449,14 +461,28 @@ struct NewConversationView: View {
         isCreating = true
         defer { isCreating = false }
         do {
-            let ref = try await store.createConversation(LaunchRequest(
+            var launchRequest = LaunchRequest(
                 project: project,
                 provider: provider.id,
                 model: modelID,
                 modeId: modeID,
                 thinkingOptionId: thinkingID,
-                prompt: prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            ), on: hostID)
+                prompt: prompt.trimmingCharacters(in: .whitespacesAndNewlines),
+                workspace: workspace.choice
+            )
+            // The daemon's acknowledgement of this exact send didn't match: never reissue it.
+            if sendIdentity.isBlocked(for: launchRequest) {
+                throw BridgeError.runtime("上次发送的确认不一致，可能已经建好。请回到列表刷新确认；如需重发，请先修改内容或选择。")
+            }
+            launchRequest.idempotencyKey = sendIdentity.key(for: launchRequest)
+            let ref: AgentRef
+            do {
+                ref = try await store.createConversation(launchRequest, on: hostID)
+                sendIdentity.reset()
+            } catch {
+                if SendIdentity<LaunchRequest>.isNoReplay(error) { sendIdentity.block() }
+                throw error
+            }
             var fresh = LaunchPreferences.load()
             fresh.remember(LaunchChoice(provider: provider.id, model: modelID, mode: modeID, thinking: thinkingID))
             fresh.save()

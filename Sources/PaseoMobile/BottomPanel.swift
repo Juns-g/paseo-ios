@@ -2,8 +2,10 @@
 // monocode/mobile/src/features/sessions/LiveSessions.tsx (MIT, Copyright (c) 2026 Nick)
 // and paseo/packages/app/src/agent-stream/view.tsx and composer/index.tsx (queue track; Apache-2.0,
 // Copyright (c) 2025-present Mohamed Boudra). The queue's pause and the steer hint follow the Paseo fork
-// of Monocode (98f900c1, 24630f8f; MIT).
+// of Monocode (98f900c1, 24630f8f; MIT). The photo attachments' limits follow monocode's attachments.ts
+// (see ImageAttachments.swift).
 import PaseoCore
+import PhotosUI
 import SwiftUI
 
 // MARK: - Bottom panel
@@ -84,6 +86,18 @@ private struct Composer: View {
     /// The "sent to the running turn" note, by sequence so a newer one outlives an older timer.
     @State private var steerHint: Int?
     @State private var steers = 0
+    @State private var images: [ImageAttachment] = []
+    @State private var showsPhotoPicker = false
+    @State private var pickedPhotos: [PhotosPickerItem] = []
+    @State private var identity = SendIdentity<SendInput>()
+    /// The decision of the send `identity` holds, reused when it is retried.
+    @State private var sentDecision: SendBehavior.Decision?
+
+    private struct SendInput: Hashable, Sendable {
+        var text: String
+        var images: [UUID]
+        var alternate: Bool
+    }
 
     var body: some View {
         VStack(spacing: 8) {
@@ -100,11 +114,15 @@ private struct Composer: View {
                     .transition(.opacity)
                     .accessibilityAddTraits(.updatesFrequently)
             }
+            if !images.isEmpty {
+                AttachmentStrip(images: images) { removed in images.removeAll { $0.id == removed.id } }
+                    .transition(.opacity)
+            }
             ComposerBar(
                 text: $text,
                 placeholder: placeholder,
-                showsStop: agent.isRunning && trimmed.isEmpty,
-                canSend: !trimmed.isEmpty,
+                showsStop: agent.isRunning && trimmed.isEmpty && images.isEmpty,
+                canSend: !trimmed.isEmpty || !images.isEmpty,
                 isBusy: isSending,
                 flagsPlus: (contextUsage ?? 0) > 0.85,
                 alternateTitle: behavior.alternateTitle(isRunning: agent.isRunning, hasPendingPermission: !agent.pendingPermissions.isEmpty),
@@ -117,7 +135,23 @@ private struct Composer: View {
         }
         .animation(.snappy, value: agent.ref.flatMap { store.queues[$0] })
         .animation(.easeOut(duration: 0.25), value: steerHint)
+        .animation(.snappy, value: images.map(\.id))
         .failureAlert($failure)
+        .photosPicker(
+            isPresented: $showsPhotoPicker,
+            selection: $pickedPhotos,
+            maxSelectionCount: max(1, ImageAttachments.maxCount - images.count),
+            matching: .images
+        )
+        .onChange(of: pickedPhotos) { _, items in
+            guard !items.isEmpty else { return }
+            pickedPhotos = []
+            Task {
+                let result = await ImageAttachments.load(items, held: images)
+                images += result.added
+                if let problem = result.problem { failure = problem }
+            }
+        }
         .task(id: agent.provider) {
             providers = (try? await store.session(for: agent)?.providers(cwd: agent.cwd)) ?? []
         }
@@ -134,11 +168,28 @@ private struct Composer: View {
     private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func send(alternate: Bool) {
+        // One send at a time: a second tap mustn't allocate an id or decide again while the first runs.
+        guard !isSending else { return }
+        guard let ref = agent.ref else {
+            failure = "不知道这个会话在哪台主机上"
+            return
+        }
         let message = trimmed
+        let held = images
+        let input = SendInput(text: message, images: held.map(\.id), alternate: alternate)
+        // A retry of the same send keeps its message id and the steer / interrupt / queue decided first.
+        let decision = identity.existingKey(for: input) != nil
+            ? (sentDecision ?? store.decide(ref, behavior: behavior, alternate: alternate))
+            : store.decide(ref, behavior: behavior, alternate: alternate)
+        let messageId = identity.key(for: input)
+        sentDecision = decision
         perform(.light) {
-            guard let ref = agent.ref else { throw BridgeError.runtime("不知道这个会话在哪台主机上") }
-            let result = try await store.submit(message, to: ref, behavior: behavior, alternate: alternate)
+            let result = try await store.submit(message, to: ref, decision: decision,
+                                                images: held.map(\.outgoing), messageId: messageId)
+            identity.reset()
+            sentDecision = nil
             text = ""
+            images.removeAll { image in held.contains { $0.id == image.id } }
             if result == .steered { showSteerHint() }
         }
     }
@@ -186,6 +237,12 @@ private struct Composer: View {
     }
 
     @ViewBuilder private var plusMenu: some View {
+        Button {
+            showsPhotoPicker = true
+        } label: {
+            Label("照片", systemImage: "photo")
+        }
+        .disabled(images.count >= ImageAttachments.maxCount)
         if !hasSettings {
             Button {} label: { Text(providers.isEmpty ? "正在加载…" : "没有可调整的设置") }
                 .disabled(true)

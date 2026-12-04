@@ -34,10 +34,13 @@ queue; Swift only provides the host APIs the SDK needs.
 
 - **The boundary.** Swift never parses raw protocol frames. `bridge.ts` exposes coarse async calls:
   - **reads:** connect / route attempts, listAgents, listPins, listArchived, openTimeline, loadOlder, ping,
-    launchOptions, providers, readImage, fileSize;
+    launchOptions, providers, readImage, fileSize, workspaceChoices, worktreeOptions, checkoutStatus,
+    checkoutDiff;
   - **writes:** sendMessage, cancelAgent, respondToPermission, archiveAgent, unarchiveAgent, deleteAgent,
     renameAgent, renameWorkspace, addLabels, setPinned, markRead, markUnread, setMode, setModel,
-    setThinking, createConversation.
+    setThinking, createConversation (optionally joining a workspace, or on an existing or new worktree;
+    the idempotency key comes from the phone, one per send). sendMessage and createConversation carry
+    images.
 
   The bridge shapes list snapshots, pin sets, timeline resets and live deltas into JSON events pushed to
   Swift. State travels only on this one ordered event channel, and replies only say "done", so a later
