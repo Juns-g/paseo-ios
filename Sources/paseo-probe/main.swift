@@ -9,6 +9,7 @@
 //   $P --direct 127.0.0.1:6767 --race-file <pairing-link file>   (route race, read-only)
 //   $P --pairing-env PASEO_PAIRING --images <title>   (Markdown images of one conversation, read-only)
 //   $P --direct 127.0.0.1:6767 --workspaces [project]   (workspace choices, worktrees, branches, diff counts; read-only)
+//   $P --direct 127.0.0.1:6767 --projects   (the project switcher's order and per-project counts; read-only)
 #if os(macOS)
 import Foundation
 import ImageIO
@@ -214,6 +215,17 @@ do {
     if let top = leads.max(by: { $0.1.count < $1.1.count }) { print("[\(label)] largest workspace: \(top.0.displayTitle.prefix(30)) holds \(top.1.count)") }
     let recent = rows.sorted { $0.updatedAt > $1.updatedAt }.prefix(30)
     print("[\(label)] 30 most recent rows: \(Set(recent.map(\.displayTitle)).count) distinct titles, \(recent.compactMap(\.pinKey).count - Set(recent.compactMap(\.pinKey)).count) repeated workspaces")
+
+    if arguments.contains("--projects") {
+        // Read-only: the list's project switcher (pins aren't read here, so nothing goes first for them),
+        // then what each project's scope shows as rows.
+        let projects = ProjectScope.projects(agents, pinnedAt: [:], options: ListOptions())
+        print("[\(label)] project scope: \(projects.count) projects, \(projects.reduce(0) { $0 + $1.count }) rows in all")
+        for project in projects {
+            let scoped = ListArrangement.sections(agents, pinnedAt: [:], options: ListOptions(project: project.id)).flatMap(\.agents).count
+            print("[\(label)]   \(project.name.prefix(28)): rows=\(project.count) scoped=\(scoped) running=\(project.running) waiting=\(project.needsInput) unread=\(project.unread) latest=\(Date(timeIntervalSince1970: project.latest / 1000).formatted(date: .abbreviated, time: .shortened))")
+        }
+    }
 
     if arguments.contains("--workspaces") {
         // Read-only: what the new-conversation workspace picker and the changes view would get for one

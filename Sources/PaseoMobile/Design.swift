@@ -18,6 +18,8 @@ enum Pref {
     static let haptics = "pref.haptics"
     /// The list's host filter: a host id, or empty for every enabled host.
     static let listHost = "pref.listHost"
+    /// The list's project scope: a `scopedProjectKey`, or empty for every project.
+    static let listProject = "pref.listProject"
 
     /// Carries the old steer toggle over to the send-behaviour choice.
     static func migrate(_ defaults: UserDefaults = .standard) {
@@ -150,6 +152,15 @@ final class Router {
     var columnVisibility = NavigationSplitViewVisibility.automatic
     /// ⌘F: bumped to focus the list's search field.
     var searchRequests = 0
+    /// The list's project scope (its host and project), kept here so ⌘N starts there too.
+    var scope: NewConversation?
+    /// ⌘⌥← / ⌘⌥→: the list steps to the previous or next project (-1 or +1) and clears it.
+    var projectStep: Int?
+
+    /// A new conversation in the list's project scope, else anywhere.
+    func newConversationInScope() {
+        newConversation = .init(hostID: scope?.hostID, projectKey: scope?.projectKey)
+    }
 
     func open(_ ref: AgentRef) {
         path = [ref]

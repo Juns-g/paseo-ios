@@ -1,5 +1,6 @@
 // Adapted from monocode/mobile/src/features/sessions/{LiveSessions,FinishedSessions,SessionsPage,SessionFilterMenu}.tsx
-// (MIT, Copyright (c) 2026 Nick).
+// (MIT, Copyright (c) 2026 Nick); the project scope from
+// monocode-native/mobile/src/features/workspace/{WorkspaceDrawer,ProjectScreen}.tsx (MIT, Copyright (c) 2026 Nick and contributors).
 import PaseoCore
 import SwiftUI
 
@@ -24,9 +25,15 @@ struct ConversationListView: View {
     @State private var held: [ListSection]?
     /// Only one host's conversations (the official sidebar's host filter); empty for all hosts.
     @AppStorage(Pref.listHost) private var hostFilterID = ""
+    /// The project the list is scoped to (a `scopedProjectKey`), empty for every project; Monocode's
+    /// drawer switches the screen to one project. Restored at launch while that project is listed.
+    @AppStorage(Pref.listProject) private var projectScopeID = ""
+    @State private var showsProjects = false
     @FocusState private var searchFocused: Bool
 
     var body: some View {
+        let projects = projects
+        let scope = ProjectScope.resolve(projectScopeID, in: projects)
         let sections = sections
         let badges = rowBadges
         let family = store.subAgents
@@ -42,7 +49,7 @@ struct ConversationListView: View {
                                 row(agent, context: AgentRowContext(
                                     now: context.date,
                                     showsPin: section.kind != .pinned && store.isPinned(agent),
-                                    showsProject: showsProject(in: section),
+                                    showsProject: showsProject(in: section, scoped: scope != nil && !isSearching),
                                     hostBadge: agent.hostID.flatMap { badges[$0] },
                                     subAgents: folded.rollup(of: agent),
                                     parentTitle: family.parent(of: agent)?.displayTitle), holdsSelection: agent.ref == holder)
@@ -77,10 +84,36 @@ struct ConversationListView: View {
         .searchFocused($searchFocused)
         .onChange(of: router.searchRequests) { searchFocused = true }
         .safeAreaInset(edge: .top, spacing: 0) { ConnectionBanner() }
+        // The project rail across the top, as a bar (rows blur under it); search looks through every
+        // project, so it steps aside then.
+        .safeAreaBar(edge: .top, spacing: 0) {
+            if !isSearching && (projects.count > 1 || scope != nil) {
+                ProjectStrip(projects: projects, scope: scope) { pickScope($0) }
+            }
+        }
         // No subtitle under the large title (it sat on top of it); a host filter names the host instead.
         .navigationTitle(title)
         .toolbarTitleMenu { hostMenu }
         .toolbar { toolbar }
+        .toolbar { projectsButton(projects: projects, scope: scope) }
+        .sheet(isPresented: $showsProjects) {
+            NavigationStack {
+                ProjectDrawer(projects: projects, total: projects.reduce(0) { $0 + $1.count }, scope: scope,
+                              hostNames: hostFilter == nil ? store.hostNames : [:]) { pickScope($0) }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationSizing(.form)
+        }
+        // ⌘N starts in the scope too.
+        .onChange(of: scopedProject(scope, in: projects)?.id, initial: true) {
+            let project = scopedProject(scope, in: projects)
+            router.scope = project.map { .init(hostID: $0.hostID, projectKey: $0.projectKey) }
+        }
+        .onChange(of: router.projectStep) { _, step in
+            guard let step else { return }
+            router.projectStep = nil
+            pickScope(ProjectScope.step(from: scope, by: step, in: projects))
+        }
         .task(id: filter) {
             if filter == .archived { await store.loadArchived() }
         }
@@ -145,10 +178,41 @@ struct ConversationListView: View {
     }
 
     private var listOptions: ListOptions {
+        var options = unscopedOptions
+        // Search stays global, so a conversation in another project can still be found and opened.
+        options.project = isSearching ? nil : scope
+        return options
+    }
+
+    /// The list's options before the project scope.
+    private var unscopedOptions: ListOptions {
         let hidden = store.hiddenKeys
         return ListOptions(grouping: grouping, sort: sort, filter: filter, query: query,
                            provider: providerFilter, host: hostFilter, hiddenAgents: hidden.agents, hiddenProjects: hidden.projects,
                            hostNames: hostFilter == nil ? store.hostNames : [:])
+    }
+
+    private var isSearching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    /// The projects the list can be scoped to (hidden ones and other hosts' under a host filter left
+    /// out), pinned first, then by latest activity.
+    private var projects: [ProjectSummary] {
+        ProjectScope.projects(store.allAgents + store.pinnedStandIns, pinnedAt: store.pinKeys, options: unscopedOptions)
+    }
+
+    /// The current project scope, while that project is still listed; nil for every project.
+    private var scope: String? {
+        projectScopeID.isEmpty ? nil : ProjectScope.resolve(projectScopeID, in: projects)
+    }
+
+    private func scopedProject(_ scope: String?, in projects: [ProjectSummary]) -> ProjectSummary? {
+        scope.flatMap { id in projects.first { $0.id == id } }
+    }
+
+    private func pickScope(_ id: String?) {
+        guard id != scope else { return }
+        Haptics.play(.light)
+        withAnimation(.snappy) { projectScopeID = id ?? "" }
     }
 
     private var listSource: [AgentSummary] {
@@ -172,6 +236,12 @@ struct ConversationListView: View {
 
     private var title: String {
         let base = filter == .all ? "会话" : filter.title
+        if let project = scopedProject(scope, in: projects) {
+            // The project's name; its host too when several are shown (as project sections say).
+            let host = hostFilter == nil && store.enabledHosts.count > 1 ? project.hostID.flatMap { store.hostNames[$0] } : nil
+            let name = host.map { "\(project.name) · \($0)" } ?? project.name
+            return filter == .all ? name : "\(name) · \(base)"
+        }
         guard let hostFilter, let name = store.hostNames[hostFilter] else { return base }
         return filter == .all ? name : "\(name) · \(base)"
     }
@@ -189,8 +259,10 @@ struct ConversationListView: View {
         section.kind == .pinned && !showsAllPinned ? section.agents.prefix(Self.pinnedPreview) : section.agents[...]
     }
 
-    private func showsProject(in section: ListSection) -> Bool {
-        if case .project = section.kind { false } else { true }
+    /// `scoped`: the list shows one project's rows (search looks everywhere, so rows say theirs).
+    private func showsProject(in section: ListSection, scoped: Bool) -> Bool {
+        if scoped { return false }
+        if case .project = section.kind { return false } else { return true }
     }
 
     // MARK: Rows
@@ -311,7 +383,7 @@ struct ConversationListView: View {
                 } description: {
                     Text("新建一个对话，让智能体开始工作。")
                 } actions: {
-                    Button("新建对话") { router.newConversation = .init() }
+                    Button("新建对话") { router.newConversationInScope() }
                         .buttonStyle(.glassProminent)
                 }
             }
@@ -323,6 +395,8 @@ struct ConversationListView: View {
     /// The title menu: with one host, switch between hosts; with several enabled, show all of
     /// them together or just one (the official sidebar's host filter).
     @ViewBuilder private var hostMenu: some View {
+        Button("切换项目…", systemImage: "folder") { showsProjects = true }
+        Divider()
         if store.enabledHosts.count > 1 {
             hostPicker
         } else {
@@ -399,8 +473,33 @@ struct ConversationListView: View {
         }
         ToolbarSpacer(.fixed, placement: .topBarTrailing)
         ToolbarItem(placement: .topBarTrailing) {
-            Button("新建对话", systemImage: "square.and.pencil") { router.newConversation = .init(hostID: hostFilter) }
-                .buttonStyle(.glassProminent)
+            Button("新建对话", systemImage: "square.and.pencil") {
+                // In a project's scope it starts there (its host and project preselected).
+                if let project = scopedProject(scope, in: projects) {
+                    router.newConversation = .init(hostID: project.hostID, projectKey: project.projectKey)
+                } else {
+                    router.newConversation = .init(hostID: hostFilter)
+                }
+            }
+            .buttonStyle(.glassProminent)
+        }
+    }
+
+    /// The drawer's button, leading as Monocode's menu button: its dot says another project has
+    /// something waiting or unread.
+    @ToolbarContentBuilder private func projectsButton(projects: [ProjectSummary], scope: String?) -> some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Button {
+                showsProjects = true
+            } label: {
+                Image(systemName: scope == nil ? "folder" : "folder.fill")
+                    .overlay(alignment: .topTrailing) {
+                        if scope != nil && projects.contains(where: { $0.id != scope && $0.wantsAttention }) {
+                            UnreadDot().offset(x: 4, y: -3)
+                        }
+                    }
+            }
+            .accessibilityLabel("项目")
         }
     }
 }

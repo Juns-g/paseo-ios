@@ -129,6 +129,18 @@ queue; Swift only provides the host APIs the SDK needs.
   - Filters: all, running, needs input, unread, archived.
   - Search covers title, project, workspace, branch and labels.
   - Hidden conversations and projects, and collapsed sections, are stored on this device only.
+- **Project scope** (`ProjectScope`, unit-tested; Monocode's phone drawer and desktop project rail).
+  - The list shows everything (全部) or one project, identified as project sections are (host +
+    `projectKey`, `scopedProjectKey`). Inside a scope, pinned / live / grouping / sort / filters work as
+    usual; search stays global so any conversation can be found.
+  - Projects are ordered pinned first (one of their workspaces is pinned), then by latest activity, and
+    respect hidden projects and the host filter. Their count is the rows that project's scope shows.
+  - A glass chip strip under the title switches in one tap; the leading folder button (or the title
+    menu's 切换项目…) opens a drawer sheet with counts, running / needs-input / unread cues and search.
+    ⌘⌥← / ⌘⌥→ step to the previous / next project and stop at either end.
+  - 新建对话 (button, ⌘N, empty state) preselects the scope's host and project.
+  - The scope is stored per device (`pref.listProject`) and used again while that project is listed,
+    else the list shows everything. The iPad sidebar is the same list, so it shares the scope.
 - **Sub-agents** (`SubAgentFamily`, unit-tested; parent from the `paseo.parent-agent-id` label, as the
   official app; a parent on another daemon doesn't count).
   - While its parent is in the list, a child has no row of its own. The parent's row shows "↳ 13", or
@@ -194,7 +206,8 @@ queue; Swift only provides the host APIs the SDK needs.
     centred beside it, on the composer's centre line. The transcript lays rows out at the column's width
     and offset; its background and scroll indicator stay full width.
   - New conversation, settings, rename, labels and turn details open as form or page sheets.
-  - Keyboard: ⌘N new conversation, ⌘F search, ⌘↩ send, ⌘. stop the running turn, ⌘, settings.
+  - Keyboard: ⌘N new conversation (in the list's project scope), ⌘F search, ⌘↩ send, ⌘. stop the
+    running turn, ⌘⌥← / ⌘⌥→ previous / next project, ⌘, settings.
 
 ## The app icon
 
@@ -296,6 +309,7 @@ PASEO_PAIRING="$(paseo daemon pair --json | python3 -c 'import json,sys;print(js
 | `--longest <N>` | Pages each of the N most recent conversations back to its start (at most 15 pages each), folding after every page; prints open and fold times and whether old item ids are kept |
 | `--transcript <id>` | Native transcript projection for one conversation: cold and warm, everything expanded, and incremental versus full parsing of its longest reply streamed 12 characters at a time |
 | `--race-file <file>` | Races the `--direct` address (as LAN) against the pairing link in the file (as relay), as host routes do, then lists agents on the winner |
+| `--projects` | The list's project switcher: projects in order with their row, running, waiting and unread counts, and the rows each project's scope shows |
 | `--images <title>` | For the conversation whose title contains `<title>`: its Markdown images through the app's own pipeline (resolve, read, decode), plus the too-large path |
 
 ## Status
@@ -303,7 +317,7 @@ PASEO_PAIRING="$(paseo daemon pair --json | python3 -c 'import json,sys;print(js
 | Area | State |
 | --- | --- |
 | JS bundle (esbuild IIFE, about 870 KB) | ✅ |
-| PaseoCore unit tests (macOS) | ✅ 124 tests |
+| PaseoCore unit tests (macOS) | ✅ 146 tests |
 | iOS build and install | ✅ tested on an iPhone 17 Pro (iOS 27) and an iPad Pro 11-inch (M5, iPadOS 27.2) |
 | List: pins, grouping / sort / filters / search, swipe actions, context menus, hiding, archived, sub-agent folding | ✅ |
 | Conversation: native transcript, folded work, live progress, Markdown, inline images, composer, mode / model / thinking, approval / question / error / usage-limit cards, turn details, steer / interrupt / queue | ✅ |

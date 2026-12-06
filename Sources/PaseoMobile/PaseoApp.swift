@@ -194,7 +194,7 @@ private struct NoConversationSelected: View {
             Text("选择一个对话")
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(.secondary)
-            Button("新建对话", systemImage: "square.and.pencil") { router.newConversation = .init() }
+            Button("新建对话", systemImage: "square.and.pencil") { router.newConversationInScope() }
                 .buttonStyle(.glass)
                 .padding(.top, 8)
         }
@@ -209,7 +209,7 @@ private struct PaseoCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button("新建对话") { router.newConversation = .init() }
+            Button("新建对话") { router.newConversationInScope() }
                 .keyboardShortcut("n")
         }
         CommandGroup(replacing: .appSettings) {
@@ -219,6 +219,10 @@ private struct PaseoCommands: Commands {
         CommandMenu("会话") {
             Button("搜索会话") { router.focusSearch() }
                 .keyboardShortcut("f")
+            Button("上一个项目") { router.projectStep = -1 }
+                .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+            Button("下一个项目") { router.projectStep = 1 }
+                .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
             Button("停止当前回合") { stop() }
                 .keyboardShortcut(".")
                 .disabled(running == nil)

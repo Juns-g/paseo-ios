@@ -30,10 +30,12 @@ public struct ListOptions: Equatable, Sendable {
     public var hiddenProjects: Set<String>
     /// Names of the hosts shown together; with more than one, project sections say which host.
     public var hostNames: [UUID: String]
+    /// Only one project's conversations (the list's project scope), by `AgentSummary.scopedProjectKey`.
+    public var project: String?
 
     public init(grouping: Grouping = .live, sort: Sort = .activity, filter: Filter = .all, query: String = "",
                 provider: String? = nil, host: UUID? = nil, hiddenAgents: Set<String> = [], hiddenProjects: Set<String> = [],
-                hostNames: [UUID: String] = [:]) {
+                hostNames: [UUID: String] = [:], project: String? = nil) {
         self.grouping = grouping
         self.sort = sort
         self.filter = filter
@@ -43,6 +45,7 @@ public struct ListOptions: Equatable, Sendable {
         self.hiddenAgents = hiddenAgents
         self.hiddenProjects = hiddenProjects
         self.hostNames = hostNames
+        self.project = project
     }
 }
 
@@ -146,12 +149,13 @@ public enum ListArrangement {
         options.filter == .all && options.query.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
-    /// Not hidden on this device, and on the chosen host and provider.
-    private static func isListed(_ agent: AgentSummary, _ options: ListOptions) -> Bool {
+    /// Not hidden on this device, and on the chosen host, provider and project.
+    static func isListed(_ agent: AgentSummary, _ options: ListOptions) -> Bool {
         !options.hiddenAgents.contains(agent.key)
             && !options.hiddenProjects.contains(agent.scopedProjectKey)
             && (options.host == nil || agent.hostID == options.host)
             && (options.provider == nil || agent.provider == options.provider)
+            && (options.project == nil || agent.scopedProjectKey == options.project)
     }
 
     /// Working now or waiting for the user: Monocode's "live" sessions.
