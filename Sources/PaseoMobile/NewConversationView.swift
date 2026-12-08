@@ -187,10 +187,10 @@ struct NewConversationView: View {
             .accessibilityLabel("项目：\(project?.name ?? "未选择")")
             WorkspacePicker(hostID: hostID, project: project, selection: $workspace)
             if let project {
-                Text(project.path)
+                Text(PathDisplay.abbreviated(project.path))
                     .font(.caption.monospaced())
                     .foregroundStyle(.tertiary)
-                    .lineLimit(2)
+                    .lineLimit(1)
                     .truncationMode(.middle)
                     .padding(.horizontal, 32)
             }

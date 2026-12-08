@@ -40,14 +40,26 @@ struct ToolsTab: View {
                         Text(session.connection == .connected
                              ? "这台主机上还没有会话。新建一个对话后，它的目录会出现在这里。"
                              : "正在连接 \(session.host.name)…")
+                    } actions: {
+                        Button("新建对话") {
+                            router.toolsHostID = session.id
+                            router.newConversation = .init(hostID: session.id)
+                        }
+                        .buttonStyle(.glassProminent)
                     }
                     .toolsChrome(title: title, place: nil)
                 }
             }
         } else {
             NavigationStack {
-                ContentUnavailableView("没有启用的主机", systemImage: "desktopcomputer",
-                                       description: Text("在 设置 › 主机 中启用或添加一台主机。"))
+                ContentUnavailableView {
+                    Label("没有启用的主机", systemImage: "desktopcomputer")
+                } description: {
+                    Text("在 设置 › 主机 中启用或添加一台主机。")
+                } actions: {
+                    Button("管理主机") { router.showsSettings = true }
+                        .buttonStyle(.glassProminent)
+                }
                     .navigationTitle(title)
                     .navigationBarTitleDisplayMode(.inline)
             }
@@ -167,10 +179,7 @@ private struct WorkspaceSwitcher: View {
         .accessibilityLabel("切换工作区，当前：\(current.title)")
     }
 
-    private func shortPath(_ path: String) -> String {
-        let home = path.replacingOccurrences(of: #"^/Users/[^/]+"#, with: "~", options: .regularExpression)
-        return home
-    }
+    private func shortPath(_ path: String) -> String { PathDisplay.abbreviated(path) }
 }
 
 // MARK: - 更多
@@ -213,11 +222,11 @@ private struct HostOverviewSections: View {
                     Text(connectionText)
                 }
             }
-            if let route = session.activeRoute { LabeledContent("线路", value: route.title) }
             if let version = session.server?.version { LabeledContent("守护进程", value: version) }
             if let latency = session.latencyMs { LabeledContent("延迟", value: "\(latency) ms") }
         }
         .task(id: session.connection == .connected) { await poll() }
+        HostRoutesSection(hostID: session.id)
         Section("会话") {
             let agents = Array(session.agents.values)
             LabeledContent("进行中", value: "\(agents.filter(\.isRunning).count)")

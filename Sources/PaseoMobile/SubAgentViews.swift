@@ -86,13 +86,13 @@ private struct SubAgentsSheet: View {
                 }
                 .listStyle(.plain)
                 .overlay {
-                    if children.isEmpty { ContentUnavailableView("没有子任务", systemImage: "arrow.triangle.branch") }
+                    if children.isEmpty { ContentUnavailableView("没有子任务", systemImage: "arrow.triangle.branch", description: Text("这个会话还没有派出子任务。")) }
                 }
             }
             .navigationTitle("\(noun)（\(children.count)）")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button(role: .close) { dismiss() } }
             }
         }
         .modifier(SheetSizing(isSplit: isSplit, idealHeight: rowHeight * CGFloat(min(max(children.count, 3), 10)) + 72))

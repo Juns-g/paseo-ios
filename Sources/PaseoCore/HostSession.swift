@@ -28,6 +28,8 @@ public final class HostSession {
     public private(set) var activeRouteID: UUID?
     /// What the last attempt on each route found, for 设置 › 主机.
     public private(set) var routeStatus: [UUID: RouteStatus] = [:]
+    /// The device push token's registration with this host (设置 › 通知).
+    public private(set) var pushStatus: PushRegistrationStatus = .noToken
 
     public enum RouteStatus: Equatable, Sendable {
         case connecting
@@ -46,6 +48,9 @@ public final class HostSession {
     @ObservationIgnored private var terminalConnections: [String: TerminalConnection] = [:]
     /// The started bridge, for keystrokes: they must leave in order, so no Task hop per key.
     @ObservationIgnored private var startedBridge: PaseoBridge?
+    @ObservationIgnored private var devicePushToken: String?
+    /// Live Activity tokens of this host's conversations, re-registered on every connect.
+    @ObservationIgnored private var activityPushTokens: Set<String> = []
     @ObservationIgnored private var connectTask: Task<Void, Never>?
     /// Set by `stop()`; a stopped session never connects again (a new one replaces it).
     @ObservationIgnored private var stopped = false
@@ -94,11 +99,14 @@ public final class HostSession {
     func update(_ host: HostConfig) {
         let removedActive = activeRouteID.map { id in !host.routes.contains { $0.id == id } } ?? false
         let added = host.routes.contains { route in !self.host.routes.contains { $0.id == route.id } }
+        let pinChanged = host.pinnedRouteID != self.host.pinnedRouteID
         self.host = host
         routeStatus = routeStatus.filter { id, _ in host.routes.contains { $0.id == id } }
         if removedActive {
             connect()
-        } else if added {
+        } else if pinChanged, let pinned = host.pinnedRouteID {
+            if pinned != activeRouteID || connection != .connected { connect() }
+        } else if pinChanged || added {
             upgradeRoute()
         }
     }
@@ -150,7 +158,8 @@ public final class HostSession {
 
     private func connect() {
         guard !stopped else { return }
-        let routes = context.routes()
+        // A pinned route is the only one tried (设置 › 主机 › 线路); 自动 races them all.
+        let routes = RoutePlan.candidates(context.routes(), pinned: host.pinnedRouteID)
         guard !routes.isEmpty else {
             connection = .disconnected("找不到该主机的连接凭据，请重新添加")
             return
@@ -303,6 +312,8 @@ public final class HostSession {
         }
         await pinsTask.value
         Task { await loadPinnedAgents(bridge) }
+        // Push tokens are leased by the daemon; registering on every connect renews the lease.
+        await registerPushTokens(on: bridge)
         latencyMs = try? await bridge.ping()
     }
 
@@ -311,7 +322,8 @@ public final class HostSession {
     /// Connected on a less preferred route (relay): try the preferred ones (LAN) and switch when one
     /// connects. The open conversation stays on screen. Runs on foreground, network changes and new routes.
     public func upgradeRoute() {
-        guard !stopped, connection == .connected, upgradeTask == nil, let active = activeRouteID else { return }
+        guard !stopped, connection == .connected, upgradeTask == nil, host.pinnedRouteID == nil,
+              let active = activeRouteID else { return }
         let routes = context.routes()
         guard let index = routes.firstIndex(where: { $0.route.id == active }), index > 0 else { return }
         let better = Array(routes[..<index])
@@ -332,6 +344,8 @@ public final class HostSession {
             if case .disconnected = connection, context.autoReconnect(), host.routes.count > 1 { connect() }
             return
         }
+        // A pinned route stays put; the SDK keeps retrying it.
+        guard host.pinnedRouteID == nil else { return }
         switch RoutePlan.onPathChange(active: activeRoute?.kind, routeCount: host.routes.count, hasLocalNetwork: hasLocalNetwork) {
         case .none: break
         case .upgrade: upgradeRoute()
@@ -502,7 +516,7 @@ public final class HostSession {
     /// The SDK retries the dropped route on its own; with another route, give that 3 s and then race
     /// them all (away from home Wi-Fi the LAN route never comes back).
     private func scheduleFailover() {
-        guard host.routes.count > 1, !stopped, context.autoReconnect(), failoverTask == nil else { return }
+        guard host.routes.count > 1, host.pinnedRouteID == nil, !stopped, context.autoReconnect(), failoverTask == nil else { return }
         failoverTask = Task {
             defer { failoverTask = nil }
             try? await Task.sleep(for: .seconds(3))
@@ -910,6 +924,49 @@ public final class HostSession {
 
     public func downloadToken(cwd: String, path: String) async throws -> FileDownload {
         try await connectedBridge().downloadToken(cwd: cwd, path: path)
+    }
+
+    // MARK: - Push tokens
+
+    func setDevicePushToken(_ token: String?) {
+        let previous = devicePushToken
+        devicePushToken = token
+        guard token != previous else { return }
+        if token == nil {
+            pushStatus = .noToken
+        } else if connection == .connected, let bridge = startedBridge {
+            Task { await registerPushTokens(on: bridge) }
+        } else {
+            pushStatus = .waiting
+        }
+        if let previous, connection == .connected, let bridge = startedBridge {
+            Task { try? await bridge.unregisterPushToken(previous) }
+        }
+    }
+
+    /// A Live Activity's update token, kept until `removeActivityPushToken` (the activity ended).
+    public func registerActivityPushToken(_ token: String) {
+        guard activityPushTokens.insert(token).inserted else { return }
+        guard connection == .connected, let bridge = startedBridge else { return }
+        Task { try? await bridge.registerPushToken(token) }
+    }
+
+    public func removeActivityPushToken(_ token: String) {
+        guard activityPushTokens.remove(token) != nil else { return }
+        guard connection == .connected, let bridge = startedBridge else { return }
+        Task { try? await bridge.unregisterPushToken(token) }
+    }
+
+    private func registerPushTokens(on bridge: PaseoBridge) async {
+        if let token = devicePushToken {
+            do {
+                try await bridge.registerPushToken(token)
+                pushStatus = .sent(.now)
+            } catch {
+                pushStatus = .failed(error.localizedDescription)
+            }
+        }
+        for token in activityPushTokens { try? await bridge.registerPushToken(token) }
     }
 
     // MARK: - Overview (read only)

@@ -172,6 +172,7 @@ public final class AppStore {
             agentsChanged: { [weak self] agents, removed in self?.agentsChanged(on: id, agents, removed: removed) },
             learnedServerId: { [weak self] serverId in self?.learn(serverId, for: id) }))
         sessions[id] = session
+        session.setDevicePushToken(devicePushToken)
         session.start()
     }
 
@@ -254,10 +255,54 @@ public final class AppStore {
     public func removeRoute(_ routeID: UUID, from hostID: UUID) {
         guard let index = hosts.firstIndex(where: { $0.id == hostID }), hosts[index].routes.count > 1 else { return }
         hosts[index].routes.removeAll { $0.id == routeID }
+        if hosts[index].pinnedRouteID == routeID { hosts[index].pinnedRouteID = nil }
         hostStore.hosts = hosts
         hostStore.removeTarget(for: routeID)
         sessions[hostID]?.update(hosts[index])
     }
+
+    /// Fixes one route for a host (nil: 自动, race them all with LAN preferred). Switches at once.
+    public func setPinnedRoute(_ routeID: UUID?, for hostID: UUID) {
+        guard let index = hosts.firstIndex(where: { $0.id == hostID }) else { return }
+        guard routeID == nil || hosts[index].routes.contains(where: { $0.id == routeID }) else { return }
+        hosts[index].pinnedRouteID = routeID
+        hostStore.hosts = hosts
+        sessions[hostID]?.update(hosts[index])
+    }
+
+    /// What a route is (局域网 / Tailscale / 中继), from its kind and Keychain address.
+    public func routeLabel(_ route: HostRoute) -> RouteLabel {
+        if let cached = routeLabels[route.id] { return cached }
+        let label = RouteLabel(kind: route.kind, target: route.kind == .direct ? hostStore.target(for: route.id) : nil)
+        routeLabels[route.id] = label
+        return label
+    }
+
+    /// Route labels need a Keychain read; a route's address never changes, so once is enough.
+    @ObservationIgnored private var routeLabels: [UUID: RouteLabel] = [:]
+
+    // MARK: - Push
+
+    /// This device's push tokens (the APNs device token; Live Activity tokens are per host, see
+    /// `HostSession.registerPushToken`). Every enabled host gets them on each connect.
+    public private(set) var devicePushToken: String?
+
+    public func setDevicePushToken(_ token: String?) {
+        guard token != devicePushToken else { return }
+        devicePushToken = token
+        for session in sessions.values { session.setDevicePushToken(token) }
+    }
+
+    /// The host whose daemon has this `serverId`, for a tapped notification.
+    public func hostID(forServerId serverId: String) -> UUID? {
+        hosts.first { $0.serverId == serverId }?.id
+            ?? sessions.values.first { $0.server?.serverId == serverId }?.id
+    }
+
+    /// Agents changed on a host (after the store's own bookkeeping): the Live Activities follow them.
+    @ObservationIgnored public var onAgentsChanged: ((_ agents: [AgentSummary]) -> Void)?
+    /// A prompt left this device for a conversation (sent, steered or a new conversation).
+    @ObservationIgnored public var onPromptSent: ((_ ref: AgentRef) -> Void)?
 
     private func attach(_ route: HostRoute, target: String, to hostID: UUID, serverId: String?) throws {
         guard let index = hosts.firstIndex(where: { $0.id == hostID }) else { throw BridgeError.runtime("主机已删除") }
@@ -529,7 +574,9 @@ public final class AppStore {
     }
 
     public func createConversation(_ launch: LaunchRequest, on hostID: UUID) async throws -> AgentRef {
-        AgentRef(hostID: hostID, agentId: try await route(hostID).createConversation(launch))
+        let ref = AgentRef(hostID: hostID, agentId: try await route(hostID).createConversation(launch))
+        onPromptSent?(ref)
+        return ref
     }
 
     /// The host offers joining a workspace or starting in a worktree (`workspaceMultiplicity`).
@@ -564,6 +611,7 @@ public final class AppStore {
         let session = try route(ref)
         sentAt[ref] = .now
         try await session.send(text, to: ref.agentId, steer: steer, messageId: messageId, images: images)
+        onPromptSent?(ref)
     }
 
     // MARK: - Sending while a turn runs
@@ -683,6 +731,7 @@ public final class AppStore {
             prompts.observe(ref, pending: [])
             running.remove(ref)
         }
+        onAgentsChanged?(agents)
     }
 
     #if DEBUG

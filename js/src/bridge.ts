@@ -1511,6 +1511,23 @@ async function hostOverview() {
   return { overview: output };
 }
 
+// ---------------------------------------------------------------- push tokens
+
+/**
+ * The SDK's own `register_push_token` (fire-and-forget; the daemon keeps a lease and renews it on each
+ * register). The user's fork accepts `apns:<env>:<hex>` device tokens and `apns-la:<env>:<activityId>:<hex>`
+ * Live Activity tokens beside Expo ones; other daemons ignore what they can't parse.
+ */
+async function registerPushToken({ token }: { token: string }) {
+  requireClient().registerPushToken(token);
+  return {};
+}
+
+async function unregisterPushToken({ token }: { token: string }) {
+  await requireClient().unregisterPushToken(token);
+  return {};
+}
+
 const methods: Record<string, (args: any) => Promise<unknown>> = {
   connect,
   attempt,
@@ -1547,6 +1564,8 @@ const methods: Record<string, (args: any) => Promise<unknown>> = {
   readFile,
   downloadToken,
   hostOverview,
+  registerPushToken,
+  unregisterPushToken,
   ...agentActions,
 };
 

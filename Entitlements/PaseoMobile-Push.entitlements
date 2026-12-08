@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Push notifications (device and Live Activity tokens). Not wired into the build by default:
+	     the App ID page.juns.paseo has no Push capability yet. To enable, see README "Push". Xcode's
+	     archive / export sets the value to "production" for TestFlight and App Store builds. -->
+	<key>aps-environment</key>
+	<string>development</string>
+</dict>
+</plist>

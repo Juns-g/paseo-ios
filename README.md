@@ -38,6 +38,18 @@ conversation.
 - **iPad:** a sidebar plus detail split view, a centred readable column, form sheets and keyboard
   shortcuts. iPhone, Slide Over and narrow windows use the single-column layout.
 - **Offline cache:** the list and the last rows of each conversation show at once while the app reconnects.
+- **Push and Live Activities** (needs a daemon that accepts native APNs tokens, such as the user's fork, and
+  a build with the push entitlement; see "Push" below): every enabled host gets this device's token on each
+  connect. Tapping a notification opens its conversation on its host. A conversation you send to gets a
+  Live Activity (lock screen and Dynamic Island) showing 运行中 / 等你处理 / 已完成 / 出错了. The app updates it
+  while it runs, and the daemon pushes updates through the activity's own token when it doesn't. 设置 › 通知
+  shows the permission and each host's registration.
+- **Routes and latency:** 设置 › 主机 and 更多 list each host's routes (局域网, Tailscale, 中继), each with
+  its measured latency, and the live route is checked. 使用线路 is 自动 (race them all, LAN first) or one
+  fixed route.
+- **Chat text:** bold that CommonMark leaves literal next to CJK punctuation (`**重要。**的`) is bold.
+  `$…$` and `$$…$$` show their formula source in monospace (no math renderer). Code blocks and formula
+  blocks have a copy button.
 - **Tabs:** 对话 (conversations), 文件 (files), 终端 (terminals) and 更多 (host overview and settings), with
   the structure borrowed from MoRemote's shell. Each of the last three shows one host, switchable under its
   title; files and terminals also pick one of that host's working directories (one per directory, the most recently active by default).
@@ -60,7 +72,6 @@ conversation.
 - **Devices:** iOS / iPadOS 26 or later. Tested on an iPhone 17 Pro (iOS 27) and an iPad Pro 11-inch
   (iPadOS 27.2).
 - **Not done yet:**
-  - push notifications;
   - sending images or files;
   - worktree isolation and a start branch for new conversations;
   - archiving or detaching sub-agents from their parent;
@@ -133,6 +144,22 @@ SwiftUI target for macOS. Recent toolchains warn that the flag is deprecated; it
 - A free team's provisioning profiles expire after **7 days**. Rebuild and reinstall to renew them; the
   app's data stays.
 - A free team also needs a bundle id of your own (next section).
+
+## Push
+
+Push is built but not signed in by default: the App ID `page.juns.paseo` needs the Push Notifications
+capability first (developer portal › Identifiers). Live Activities work locally without it.
+- **To enable:** add the entitlements file to `xtool.yml` and regenerate:
+
+  ```sh
+  printf 'entitlementsPath: Entitlements/PaseoMobile-Push.entitlements\n' >> xtool.yml && xtool dev generate-xcode-project && python3 scripts/add-app-icon.py
+  ```
+
+  The file says `aps-environment = development`; an App Store / TestFlight export rewrites it to `production`.
+- **Environment:** the app picks the token environment from its own provisioning profile (development → sandbox;
+  no embedded profile, as in TestFlight and App Store builds → production).
+- **Widget extension:** the Live Activity widget is `page.juns.paseo.PaseoWidgets`. Signing needs that App ID
+  too, which automatic signing creates.
 
 ## Use your own bundle id
 

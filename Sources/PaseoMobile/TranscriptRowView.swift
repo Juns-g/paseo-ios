@@ -151,7 +151,8 @@ private final class TranscriptDecorationCanvas: UIView {
             context.restoreGState()
         }
         for mark in model.marks {
-            let isCopy = model.kind == .footer && mark.rect.minX == 20
+            // The reply's copy mark (footer) or a code block's (its only mark).
+            let isCopy = (model.kind == .footer && mark.rect.minX == 20) || model.kind == .code
             if copied && isCopy {
                 model.contentColor.withAlphaComponent(0.08).setFill()
                 UIBezierPath(roundedRect: mark.rect.insetBy(dx: -4, dy: -4), cornerRadius: 6).fill()

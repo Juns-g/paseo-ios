@@ -58,6 +58,21 @@ public struct FileDownload: Codable, Sendable {
 
 // MARK: - Paths
 
+/// Host paths as the app shows them: the home directory as `~` (`/Users/me/code/x` → `~/code/x`,
+/// `/home/me/x` → `~/x`). Long ones are cut in the middle by the view (`.truncationMode(.middle)`).
+public enum PathDisplay {
+    public static func abbreviated(_ path: String) -> String {
+        for prefix in ["/Users/", "/home/"] where path.hasPrefix(prefix) {
+            let rest = path.dropFirst(prefix.count)
+            guard let user = rest.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first, !user.isEmpty else { continue }
+            let tail = rest.dropFirst(user.count)
+            return tail.isEmpty || tail == "/" ? "~" : "~" + tail
+        }
+        if path == "/root" || path.hasPrefix("/root/") { return "~" + path.dropFirst("/root".count) }
+        return path
+    }
+}
+
 /// Workspace-relative paths as the file browser uses them: "." is the workspace root.
 public enum FilePath {
     public static let root = "."

@@ -317,6 +317,15 @@ public final class PaseoBridge: @unchecked Sendable {
         return reply.overview
     }
 
+    /// Registers a push token with the daemon (no reply; the daemon leases it and a later register renews it).
+    public func registerPushToken(_ token: String) async throws {
+        try await perform("registerPushToken", ["token": token])
+    }
+
+    public func unregisterPushToken(_ token: String) async throws {
+        try await perform("unregisterPushToken", ["token": token])
+    }
+
     // MARK: - Plumbing
 
     private struct OverviewReply: Decodable { var overview: HostOverview }

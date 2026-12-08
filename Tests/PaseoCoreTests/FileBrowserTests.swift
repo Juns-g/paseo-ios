@@ -81,3 +81,12 @@ import Testing
     #expect(!chinese.contains("Dec"))
     #expect(FileDate.format(date, locale: Locale(identifier: "en_US"), timeZone: utc).contains("Dec"))
 }
+
+@Test func pathsShowTheHomeDirectoryAsTilde() {
+    #expect(PathDisplay.abbreviated("/Users/me/code/example-workspace") == "~/code/example-workspace")
+    #expect(PathDisplay.abbreviated("/Users/me") == "~")
+    #expect(PathDisplay.abbreviated("/home/dev/src/") == "~/src/")
+    #expect(PathDisplay.abbreviated("/root/x") == "~/x")
+    #expect(PathDisplay.abbreviated("/tmp/a") == "/tmp/a")
+    #expect(PathDisplay.abbreviated("/Users/") == "/Users/")
+}

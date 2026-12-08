@@ -157,7 +157,7 @@ private struct WorkspaceSheet: View {
                 if selection.mode == .existingWorktree {
                     Section("选择 worktree") {
                         ForEach(options.worktrees) { info in
-                            item(Self.name(of: info), caption: info.path, selected: selection.worktreePath == info.path) {
+                            item(Self.name(of: info), caption: PathDisplay.abbreviated(info.path), selected: selection.worktreePath == info.path) {
                                 selection.worktreePath = info.path
                             }
                         }
@@ -177,7 +177,7 @@ private struct WorkspaceSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                    Button(role: .close) { dismiss() }
                 }
             }
         }

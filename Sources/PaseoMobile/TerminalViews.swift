@@ -68,7 +68,8 @@ struct TerminalListView: View {
                 ContentUnavailableView {
                     Label("没有终端", systemImage: "apple.terminal")
                 } description: {
-                    Text(place.cwd).font(.footnote.monospaced())
+                    Text(PathDisplay.abbreviated(place.cwd)).font(.footnote.monospaced())
+                        .lineLimit(1).truncationMode(.middle)
                 } actions: {
                     Button("新建终端") { Task { await create() } }
                         .buttonStyle(.glassProminent)
@@ -90,7 +91,14 @@ struct TerminalListView: View {
                 .refreshable { await load() }
             }
         } else if !isConnected {
-            ContentUnavailableView("主机未连接", systemImage: "wifi.slash", description: Text("连上主机后会列出这个工作区的终端。"))
+            ContentUnavailableView {
+                Label("主机未连接", systemImage: "wifi.slash")
+            } description: {
+                Text("连上主机后会列出这个工作区的终端。")
+            } actions: {
+                Button("重新连接") { session?.reconnectIfNeeded() }
+                    .buttonStyle(.glassProminent)
+            }
         } else {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -101,7 +109,8 @@ struct TerminalListView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(terminal.displayTitle).lineLimit(1)
                 if let cwd = terminal.cwd, cwd != place.cwd {
-                    Text(cwd).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                    Text(PathDisplay.abbreviated(cwd)).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
                 }
             }
         } icon: {
@@ -165,7 +174,7 @@ struct TerminalScreen: View {
                 // A small margin so the prompt isn't flush with the screen edge; SwiftTerm recomputes its
                 // columns from the narrower frame (and the daemon gets that size).
                 SwiftTermHost(connection: connection, title: $title)
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 12)
                     .padding(.top, 2)
                     .ignoresSafeArea(.container, edges: .bottom)
             }
@@ -437,7 +446,10 @@ final class TerminalKeyRow: UIInputView {
 
     private var controlButton: UIButton?
     private var repeatTimer: Timer?
-    private static let keys: [TerminalKey] = [.escape, .tab, .left, .down, .up, .right, .pipe, .tilde, .slash, .dash]
+    private static let keys: [TerminalKey] = [.escape, .tab, .left, .up, .down, .right, .pipe, .tilde, .slash, .dash]
+    private let scroll = UIScrollView()
+    /// Fades the row's trailing edge while more keys lie past it, so it reads as scrollable.
+    private let fade = CAGradientLayer()
 
     init(frame: CGRect) {
         super.init(frame: frame, inputViewStyle: .keyboard)
@@ -466,8 +478,10 @@ final class TerminalKeyRow: UIInputView {
         hide.accessibilityLabel = "收起键盘"
         stack.addArrangedSubview(hide)
 
-        let scroll = UIScrollView()
         scroll.showsHorizontalScrollIndicator = false
+        scroll.delegate = self
+        fade.startPoint = CGPoint(x: 0, y: 0.5)
+        fade.endPoint = CGPoint(x: 1, y: 0.5)
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(stack)
         addSubview(scroll)
@@ -495,6 +509,28 @@ final class TerminalKeyRow: UIInputView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateFade()
+    }
+
+    /// Opaque up to the last 28 pt, then clear, unless the row already shows its end.
+    fileprivate func updateFade() {
+        let overflow = scroll.contentSize.width - scroll.bounds.width - scroll.contentOffset.x
+        guard overflow > 4, scroll.bounds.width > 0 else {
+            scroll.layer.mask = nil
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fade.frame = scroll.bounds
+        let edge = max(0, 1 - 28 / scroll.bounds.width)
+        fade.colors = [UIColor.black.cgColor, UIColor.black.cgColor, UIColor.clear.cgColor]
+        fade.locations = [0, NSNumber(value: edge), 1]
+        scroll.layer.mask = fade
+        CATransaction.commit()
+    }
 
     private func makeButton(_ title: String?, symbol: String? = nil) -> UIButton {
         var config = UIButton.Configuration.gray()
@@ -563,6 +599,10 @@ final class TerminalKeyRow: UIInputView {
         repeatTimer?.invalidate()
         repeatTimer = nil
     }
+}
+
+extension TerminalKeyRow: UIScrollViewDelegate {
+    func scrollViewDidScroll(_ scrollView: UIScrollView) { updateFade() }
 }
 
 extension TerminalKeyRow: UIInputViewAudioFeedback {

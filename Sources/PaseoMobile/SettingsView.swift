@@ -30,6 +30,7 @@ struct SettingsView: View {
             appearanceSection
             listSection
             behaviorSection
+            NotificationSection()
             cacheSection
             diagnosticsSection
             aboutSection
@@ -38,7 +39,7 @@ struct SettingsView: View {
         .toolbar {
             if showsDone {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                    Button(role: .close) { dismiss() }
                 }
             }
         }
@@ -123,7 +124,7 @@ struct SettingsView: View {
         let routes = host.routes.count > 1 ? "\(host.routes.count) 条线路" : host.routes.first?.title ?? ""
         guard host.isEnabled else { return "\(routes) · 已停用" }
         if session?.connection == .connected, let route = session?.activeRoute {
-            return [route.title, "已连接", host.routes.count > 1 ? routes : nil].compactMap { $0 }.joined(separator: " · ")
+            return [store.routeLabel(route).title, "已连接", host.routes.count > 1 ? routes : nil].compactMap { $0 }.joined(separator: " · ")
         }
         return "\(routes) · \(connectionText(session?.connection ?? .idle))"
     }

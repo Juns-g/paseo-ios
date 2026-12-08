@@ -27,8 +27,14 @@ struct ConversationView: View {
         ZStack {
             if store.sessions[ref.hostID] == nil {
                 // Its host was disabled or removed while the conversation was open.
-                ContentUnavailableView("主机未启用", systemImage: "desktopcomputer.trianglebadge.exclamationmark",
-                                       description: Text("在 设置 › 主机 中启用这台主机后再打开这个会话。"))
+                ContentUnavailableView {
+                    Label("主机未启用", systemImage: "desktopcomputer.trianglebadge.exclamationmark")
+                } description: {
+                    Text("在 设置 › 主机 中启用这台主机后再打开这个会话。")
+                } actions: {
+                    Button("管理主机") { router.showsSettings = true }
+                        .buttonStyle(.glassProminent)
+                }
             } else if let model = shownModel, !showsSkeleton(model) {
                 transcript(model)
             } else {

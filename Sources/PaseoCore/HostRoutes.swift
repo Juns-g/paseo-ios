@@ -16,7 +16,71 @@ public struct HostRoute: Codable, Hashable, Sendable, Identifiable {
     public var title: String { kind == .pairing ? "中继" : "局域网" }
 }
 
+/// What a route is, for display: a LAN address, a Tailscale address, or the relay. Tailscale addresses are
+/// direct routes too; they are told apart by address (100.64.0.0/10, `fd7a:115c:a1e0::/48`, `*.ts.net`).
+/// Only the label is derived from the target; the address itself is never shown (it may hold a password).
+public enum RouteLabel: String, Sendable, Equatable {
+    case lan, tailscale, relay
+
+    public init(kind: HostConfig.Kind, target: String?) {
+        if kind == .pairing { self = .relay; return }
+        self = target.flatMap(Self.host(of:)).map(Self.isTailscale) == true ? .tailscale : .lan
+    }
+
+    public var title: String {
+        switch self {
+        case .lan: "局域网"
+        case .tailscale: "Tailscale"
+        case .relay: "中继"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .lan: "直连"
+        case .tailscale: "直连 · Tailscale 网络"
+        case .relay: "端到端加密"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .lan: "wifi"
+        case .tailscale: "point.3.connected.trianglepath.dotted"
+        case .relay: "network.badge.shield.half.filled"
+        }
+    }
+
+    /// The host part of `host:port`, `ws(s)://[user@]host[:port]/path?query`, or a bracketed IPv6 address.
+    static func host(of target: String) -> String? {
+        var text = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let scheme = text.range(of: "://") { text = String(text[scheme.upperBound...]) }
+        if let end = text.firstIndex(where: { "/?#".contains($0) }) { text = String(text[..<end]) }
+        if let at = text.lastIndex(of: "@") { text = String(text[text.index(after: at)...]) }
+        if text.hasPrefix("["), let close = text.firstIndex(of: "]") {
+            return String(text[text.index(after: text.startIndex)..<close]).lowercased()
+        }
+        if text.filter({ $0 == ":" }).count == 1, let colon = text.lastIndex(of: ":") { text = String(text[..<colon]) }
+        return text.isEmpty ? nil : text.lowercased()
+    }
+
+    static func isTailscale(_ host: String) -> Bool {
+        if host.hasSuffix(".ts.net") { return true }
+        if host.hasPrefix("fd7a:115c:a1e0:") { return true }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4, host.split(separator: ".").count == 4 else { return false }
+        return parts[0] == 100 && (64...127).contains(parts[1])
+    }
+}
+
 public enum RoutePlan {
+    /// The routes a connect tries: only the pinned one when the user fixed one that still exists,
+    /// else all of them (already in preference order).
+    public static func candidates<T>(_ routes: [(route: HostRoute, target: T)], pinned: UUID?) -> [(route: HostRoute, target: T)] {
+        guard let pinned, let only = routes.first(where: { $0.route.id == pinned }) else { return routes }
+        return [only]
+    }
+
     /// The order routes are tried and preferred in: LAN before relay, then as added.
     public static func ordered(_ routes: [HostRoute]) -> [HostRoute] {
         routes.filter { $0.kind == .direct } + routes.filter { $0.kind != .direct }

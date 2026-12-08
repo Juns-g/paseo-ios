@@ -1,8 +1,10 @@
 import PaseoCore
+import PaseoLiveActivity
 import SwiftUI
 
 @main
 struct PaseoApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var store = AppStore(
         appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0")
     @State private var router = Router()
@@ -31,6 +33,14 @@ struct PaseoApp: App {
                     applyLaunchArguments()
                     store.start()
                     restoreLastPlace()
+                    PushCenter.shared.start(store: store, router: router)
+                    LiveActivityCenter.shared.start(store: store)
+                }
+                // A Live Activity's tap: `paseo://agent/<hostID>/<agentId>`.
+                .onOpenURL { url in
+                    if let link = AgentLink.parse(url), let hostID = UUID(uuidString: link.hostID) {
+                        router.open(AgentRef(hostID: hostID, agentId: link.agentId))
+                    }
                 }
                 .onChange(of: autoReconnect) { store.autoReconnect = autoReconnect }
         }

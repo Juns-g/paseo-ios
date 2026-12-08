@@ -11,6 +11,8 @@ let package = Package(
     products: [
         // xtool packs this library product as the iOS app.
         .library(name: "PaseoMobile", targets: ["PaseoMobile"]),
+        // xtool packs this one as the widget extension (Live Activities), see xtool.yml `extensions`.
+        .library(name: "PaseoWidgets", targets: ["PaseoWidgets"]),
         .executable(name: "paseo-probe", targets: ["paseo-probe"]),
     ],
     dependencies: [
@@ -24,6 +26,7 @@ let package = Package(
         .target(
             name: "PaseoCore",
             dependencies: [
+                "PaseoLiveActivity",
                 .product(name: "cmark-gfm", package: "swift-cmark"),
                 .product(name: "cmark-gfm-extensions", package: "swift-cmark"),
             ],
@@ -33,10 +36,17 @@ let package = Package(
             name: "PaseoMobile",
             dependencies: [
                 "PaseoCore",
+                "PaseoLiveActivity",
                 "PaseoMarkdownTheme",
                 .product(name: "MarkdownUI", package: "swift-markdown-ui"),
                 .product(name: "SwiftTerm", package: "SwiftTerm", condition: .when(platforms: [.iOS])),
             ]
+        ),
+        // The Live Activity's attributes and state, shared by the app and the widget extension.
+        .target(name: "PaseoLiveActivity"),
+        .target(
+            name: "PaseoWidgets",
+            dependencies: ["PaseoLiveActivity"]
         ),
         .target(
             name: "PaseoMarkdownTheme",
@@ -49,7 +59,7 @@ let package = Package(
         ),
         .testTarget(
             name: "PaseoCoreTests",
-            dependencies: ["PaseoCore"]
+            dependencies: ["PaseoCore", "PaseoLiveActivity"]
         ),
     ]
 )

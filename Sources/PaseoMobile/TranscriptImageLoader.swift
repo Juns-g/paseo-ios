@@ -237,7 +237,7 @@ struct TranscriptImageViewer: View {
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar(chromeHidden ? .hidden : .visible, for: .navigationBar)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button(role: .close) { dismiss() } }
                 if let file {
                     ToolbarItem(placement: .primaryAction) {
                         ShareLink(item: file) { Label("分享", systemImage: "square.and.arrow.up") }

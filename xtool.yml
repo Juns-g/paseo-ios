@@ -2,3 +2,7 @@ version: 1
 bundleID: page.juns.paseo
 product: PaseoMobile
 infoPath: Info.plist
+extensions:
+  # Live Activities (lock screen and Dynamic Island). Bundle id page.juns.paseo.PaseoWidgets.
+  - product: PaseoWidgets
+    infoPath: Extensions/PaseoWidgets-Info.plist

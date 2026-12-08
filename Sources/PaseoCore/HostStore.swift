@@ -18,6 +18,8 @@ public struct HostConfig: Codable, Hashable, Sendable, Identifiable {
     public var serverId: String?
     /// Enabled hosts all stay connected; their conversations share one list.
     public var isEnabled: Bool
+    /// A route the user fixed (设置 › 主机 › 线路). Nil is 自动: race all routes, LAN preferred.
+    public var pinnedRouteID: UUID?
     /// Saved before multi-host (no flag on disk); `AppStore` decides once which of these stay on.
     var isLegacy = false
 
@@ -37,7 +39,7 @@ public struct HostConfig: Codable, Hashable, Sendable, Identifiable {
     /// The first route's kind (older builds read only this).
     public var kind: Kind { routes.first?.kind ?? .direct }
 
-    private enum CodingKeys: String, CodingKey { case id, name, kind, routes, serverId, isEnabled }
+    private enum CodingKeys: String, CodingKey { case id, name, kind, routes, serverId, isEnabled, pinnedRouteID }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -51,6 +53,7 @@ public struct HostConfig: Codable, Hashable, Sendable, Identifiable {
         let flag = try container.decodeIfPresent(Bool.self, forKey: .isEnabled)
         isEnabled = flag ?? true
         isLegacy = flag == nil
+        pinnedRouteID = try container.decodeIfPresent(UUID.self, forKey: .pinnedRouteID)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -61,11 +64,12 @@ public struct HostConfig: Codable, Hashable, Sendable, Identifiable {
         try container.encode(routes, forKey: .routes)
         try container.encodeIfPresent(serverId, forKey: .serverId)
         try container.encode(isEnabled, forKey: .isEnabled)
+        try container.encodeIfPresent(pinnedRouteID, forKey: .pinnedRouteID)
     }
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.id == rhs.id && lhs.name == rhs.name && lhs.routes == rhs.routes && lhs.serverId == rhs.serverId
-            && lhs.isEnabled == rhs.isEnabled
+            && lhs.isEnabled == rhs.isEnabled && lhs.pinnedRouteID == rhs.pinnedRouteID
     }
 
     public func hash(into hasher: inout Hasher) { hasher.combine(id) }

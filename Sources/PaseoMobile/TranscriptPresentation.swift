@@ -408,6 +408,12 @@ final class TranscriptRowModel: @unchecked Sendable {
                 horizontalRect = CGRect(x: x, y: y, width: width, height: h)
                 horizontalWidth = max(width, measured.width + 24)
                 add(value, x: x + 12, y: y + codeTop, width: max(1, measured.width + 1), height: style.line(19))
+                // 复制 at the block's top right (it stays put while the code scrolls sideways).
+                if isFirst, let copy = row.copyText, !copy.isEmpty {
+                    mark("square.on.square", x: x + width - 26, y: y + 6, size: 15, alpha: 0.45)
+                    hits.append(TranscriptHit(rect: CGRect(x: x + width - 34, y: y, width: 34, height: max(30, h)),
+                                              action: .copy(copy), label: "复制代码"))
+                }
                 height = y + h + bottom
             } else if kind == .table {
                 let columns = max(1, p.columns > 0 ? p.columns : row.cells.count)

@@ -90,7 +90,7 @@ private struct DirectoryView: View {
         switch listings.listings[folder] {
         case .loaded(let entries):
             if entries.isEmpty {
-                ContentUnavailableView("空文件夹", systemImage: "folder")
+                ContentUnavailableView("空文件夹", systemImage: "folder", description: Text("这个文件夹里没有文件。"))
             } else {
                 List(entries) { entry in
                     NavigationLink(value: entry.isDirectory ? FileRoute.folder(entry.path) : FileRoute.file(entry)) {
@@ -117,7 +117,14 @@ private struct DirectoryView: View {
             if isConnected {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ContentUnavailableView("主机未连接", systemImage: "wifi.slash")
+                ContentUnavailableView {
+                    Label("主机未连接", systemImage: "wifi.slash")
+                } description: {
+                    Text("连上主机后会列出这个文件夹。")
+                } actions: {
+                    Button("重新连接") { store.sessions[place.hostID]?.reconnectIfNeeded() }
+                        .buttonStyle(.glassProminent)
+                }
             }
         }
     }

@@ -35,11 +35,13 @@ queue; Swift only provides the host APIs the SDK needs.
 - **The boundary.** Swift never parses raw protocol frames. `bridge.ts` exposes coarse async calls:
   - **reads:** connect / route attempts, listAgents, listPins, listArchived, openTimeline, loadOlder, ping,
     launchOptions, providers, readImage, fileSize, workspaceChoices, worktreeOptions, checkoutStatus,
-    checkoutDiff, listTerminals, attachTerminal / detachTerminal, listDirectory, readFile, downloadToken;
+    checkoutDiff, listTerminals, attachTerminal / detachTerminal, listDirectory, readFile, downloadToken,
+    hostOverview;
   - **writes:** sendMessage, cancelAgent, respondToPermission, archiveAgent, unarchiveAgent, deleteAgent,
     renameAgent, renameWorkspace, addLabels, setPinned, markRead, markUnread, setMode, setModel,
     setThinking, createConversation (optionally joining a workspace, or on an existing or new worktree;
-    the idempotency key comes from the phone, one per send), createTerminal, killTerminal, and terminal
+    the idempotency key comes from the phone, one per send), createTerminal, killTerminal, register /
+    unregisterPushToken (the SDK's fire-and-forget `register_push_token`), and terminal
     keystrokes. sendMessage and createConversation carry images.
 
   The bridge shapes list snapshots, pin sets, timeline resets and live deltas into JSON events pushed to
@@ -97,6 +99,35 @@ The terminal screen and a conversation on the phone hide the tab bar.
 - **Read-only sessions** (`-PaseoOpen`): creating or ending a terminal and keystrokes are refused like any
   other write; attaching, listing and reading files still work.
 
+## Push, Live Activities and routes
+
+- **Push** (`PushCenter`; token formats and environment detection in `PaseoCore/Push.swift`, unit-tested).
+  - After permission, APNs gives a device token. It is registered as `apns:<sandbox|production>:<hex>` with
+    every enabled host on every connect (the daemon leases tokens; a register renews the lease) and again
+    when it changes.
+  - The environment comes from the app's embedded provisioning profile (`aps-environment`). TestFlight and App
+    Store builds have none, so their tokens are production.
+  - A tapped notification opens `agentId` on the host whose daemon has its `serverId` (the fork's payload keys,
+    at the top level beside `aps`).
+  - The push entitlement is a separate file, not in the build by default (README "Push").
+- **Live Activities** (`LiveActivityCenter`, the `PaseoLiveActivity` target, and the `PaseoWidgets` widget
+  extension packed by xtool's `extensions`).
+  - A prompt sent from the phone (or a new conversation) starts an activity for that conversation.
+  - `AgentActivityState(agent:)` (unit-tested) follows the list: waiting on a pending request, running, error,
+    else done. The running clock starts at the last prompt.
+  - Final states end the activity, which stays on the lock screen for 15 minutes.
+  - Each activity's push token goes to its host as `apns-la:<env>:<activityId>:<hex>`, removed when it ends. The
+    daemon's `liveactivity` pushes carry the same `content-state` JSON (`{status, agentTitle, hostName, detail?,
+    updatedAt}`; `updatedAt` in seconds, milliseconds or ISO 8601).
+  - Taps open `paseo://agent/<hostID>/<agentId>`.
+- **Routes** (`RouteLabel`, `RoutePlan.candidates`, unit-tested). Direct routes on 100.64.0.0/10,
+  `fd7a:115c:a1e0::/48` or `*.ts.net` are labelled Tailscale.
+  - A pinned route (`HostConfig.pinnedRouteID`) is the only one connected. It never upgrades or fails over; the
+    SDK keeps retrying it.
+  - 自动 keeps the race (LAN preferred).
+  - `HostRoutesSection` (设置 › 主机, 更多) probes the other routes once per visit for their connect time; the
+    live route shows its ping.
+
 ## Conversation screen
 
 - **Rendering** (from Monocode's native transcript).
@@ -121,6 +152,11 @@ The terminal screen and a conversation on the phone hide the tab bar.
   - A running turn folds only its work, with a one-line live progress at the end.
   - Block ids come from their first row, so live deltas, the end of a turn and loading older pages never
     change existing ids. Folding is cached per buffer.
+- **CJK and math** (`InlineRepair`, unit-tested).
+  - Literal `**` pairs that cmark's flanking rules leave next to CJK text or punctuation become bold.
+  - `$…$` (pandoc's rule, so currency stays text) shows as monospaced source.
+  - A paragraph that is a `$$…$$` block becomes a monospaced block.
+  - Code and formula blocks carry their whole text on the first row, for a copy button at the block's top right.
 - **Markdown.** The conversation screen parses Markdown into rows with cmark-gfm (swift-cmark 0.9.0,
   `TranscriptMarkdown`). The earlier SwiftUI renderer
   ([MarkdownUI](https://github.com/gonzalezreal/swift-markdown-ui) 2.4.1 + `PaseoMarkdownTheme`, Swift 5
@@ -296,6 +332,9 @@ Sources/PaseoCore        JSRuntime, WebSocketHost, PaseoBridge, models, AppStore
 Sources/PaseoMobile      views: list, conversation, native transcript (Transcript*.swift, NativeTranscriptView),
                          composer and cards, new conversation, settings, host details, image viewer,
                          tabs and the host overview (ToolTabs), terminals (TerminalViews, SwiftTerm), file browser
+Sources/PaseoLiveActivity  the Live Activity's attributes and state (shared by the app and the widget)
+Sources/PaseoWidgets     the widget extension (Live Activities), packed by xtool.yml `extensions`
+Extensions/, Entitlements/  the widget's Info.plist; the push entitlements (not in the build by default)
 Sources/PaseoMarkdownTheme  MarkdownUI theme (Swift 5 mode; DEBUG baseline only)
 Sources/paseo-probe      read-only checks against a real daemon (prints counts and timings only)
 Tests/PaseoCoreTests     unit tests for PaseoCore
@@ -364,7 +403,7 @@ PASEO_PAIRING="$(paseo daemon pair --json | python3 -c 'import json,sys;print(js
 | Area | State |
 | --- | --- |
 | JS bundle (esbuild IIFE, about 870 KB) | ✅ |
-| PaseoCore unit tests (macOS) | ✅ 165 tests |
+| PaseoCore unit tests (macOS) | ✅ 182 tests |
 | iOS build and install | ✅ tested on an iPhone 17 Pro (iOS 27) and an iPad Pro 11-inch (M5, iPadOS 27.2) |
 | List: pins, grouping / sort / filters / search, swipe actions, context menus, hiding, archived, sub-agent folding | ✅ |
 | Conversation: native transcript, folded work, live progress, Markdown, inline images, composer, mode / model / thinking, approval / question / error / usage-limit cards, turn details, steer / interrupt / queue | ✅ |
@@ -373,4 +412,5 @@ PASEO_PAIRING="$(paseo daemon pair --json | python3 -c 'import json,sys;print(js
 | iPad: split view, readable column, sheets, keyboard shortcuts | ✅ |
 | Terminals and read-only file browser | ✅ tried on an iPhone 17 Pro (terminal, Ctrl under Pinyin, files) |
 | Tabs (对话 / 文件 / 终端 / 更多), host and workspace switchers, host overview | 🟡 iOS build only, not yet tried on a device |
-| Push notifications, sending images or files, worktree isolation and start branch, archiving or detaching sub-agents from the parent | ✗ not yet |
+| Push, Live Activities, route pinning, CJK bold / math fallback / code copy | 🟡 iOS build only; push needs the App ID capability |
+| Sending files, worktree isolation and start branch, archiving or detaching sub-agents from the parent | ✗ not yet |

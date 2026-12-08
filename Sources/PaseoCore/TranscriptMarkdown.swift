@@ -23,7 +23,7 @@ public struct TranscriptRun: Hashable, Sendable {
         self.link = link
     }
 
-    fileprivate func sameStyle(as other: TranscriptRun) -> Bool {
+    func sameStyle(as other: TranscriptRun) -> Bool {
         bold == other.bold && italic == other.italic && code == other.code && strike == other.strike && link == other.link
     }
 }
@@ -74,6 +74,8 @@ public struct TranscriptRow: Hashable, Sendable, Identifiable {
     public var source: String?
     /// `.image` rows: what to draw and how far it has loaded.
     public var image: TranscriptImage?
+    /// The first row of a code (or display-math) block: the whole block's text, for its copy button.
+    public var copyText: String?
 
     public init(id: String, kind: Kind, text: String = "") {
         self.id = id
@@ -222,7 +224,10 @@ public struct TranscriptMarkdown: Sendable {
         }
 
         mutating func flush() {
-            if let row = current { rows.append(row) }
+            if var row = current {
+                if row.kind != .code { row.runs = InlineRepair.apply(row.runs) }
+                rows.append(row)
+            }
             current = nil
             continuation = nil
         }
@@ -290,6 +295,11 @@ public struct TranscriptMarkdown: Sendable {
                 children(&self)
                 flush()
             case "paragraph":
+                // `$$ … $$` on its own: the formula's source as a monospaced block (no math renderer).
+                if current == nil, quote == 0, lists.isEmpty, let math = InlineRepair.displayMath(Self.plain(node)) {
+                    code(math, group: "\(id):\(at):math", rowID: rowID)
+                    return
+                }
                 // The first paragraph of a list item continues the item's row.
                 if current == nil { begin(quote > 0 ? .quote : .text, rowID: rowID) }
                 children(&self)
@@ -304,16 +314,8 @@ public struct TranscriptMarkdown: Sendable {
                 flush()
                 // Bound the size of a drawable row even for a huge fence; line ids stay stable
                 // as the fence streams.
-                let group = "\(id):\(at):code"
                 let literal = cmark_node_get_literal(node).map { String(cString: $0) } ?? ""
-                var lines = literal.components(separatedBy: "\n")
-                if lines.count > 1, lines.last == "" { lines.removeLast() }
-                for (index, line) in lines.enumerated() {
-                    begin(.code, rowID: index == 0 ? rowID : "\(group):line\(index)")
-                    current!.presentation.group = group
-                    append(line, style: TranscriptRun(text: ""))
-                    flush()
-                }
+                code(literal, group: "\(id):\(at):code", rowID: rowID)
             case "html_block":
                 flush()
                 begin(quote > 0 ? .quote : .text, rowID: rowID)
@@ -372,6 +374,36 @@ public struct TranscriptMarkdown: Sendable {
         /// An image in running text gets a row of its own: the text before it ends its row (a list
         /// item's marker row stays), the image follows, and the text after it starts a new row.
         /// Headings and table cells keep one line, so there it stays a short text stand-in.
+        /// One row per line in a shared horizontally scrolling group; the first row carries the whole text.
+        mutating func code(_ literal: String, group: String, rowID: String) {
+            var lines = literal.components(separatedBy: "\n")
+            if lines.count > 1, lines.last == "" { lines.removeLast() }
+            for (index, line) in lines.enumerated() {
+                begin(.code, rowID: index == 0 ? rowID : "\(group):line\(index)")
+                current!.presentation.group = group
+                if index == 0 { current!.copyText = lines.joined(separator: "\n") }
+                append(line, style: TranscriptRun(text: ""))
+                flush()
+            }
+        }
+
+        /// A paragraph's text with its inline markup dropped (for spotting `$$ … $$`).
+        static func plain(_ node: UnsafeMutablePointer<cmark_node>) -> String {
+            var text = ""
+            var child = cmark_node_first_child(node)
+            while let current = child {
+                switch String(cString: cmark_node_get_type_string(current)) {
+                case "text", "code", "html_inline": text += cmark_node_get_literal(current).map { String(cString: $0) } ?? ""
+                case "softbreak", "linebreak": text += "\n"
+                case "emph": text += "*" + plain(current) + "*"
+                case "strong": text += "**" + plain(current) + "**"
+                default: text += plain(current)
+                }
+                child = cmark_node_next(current)
+            }
+            return text
+        }
+
         mutating func image(_ node: UnsafeMutablePointer<cmark_node>, rowID: String) {
             let source = cmark_node_get_url(node).map { String(cString: $0) } ?? ""
             let alt = Self.literal(node)

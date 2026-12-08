@@ -209,7 +209,7 @@ struct ProjectDrawer: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button("完成", systemImage: "checkmark") { dismiss() }
+                Button(role: .close) { dismiss() }
             }
         }
     }

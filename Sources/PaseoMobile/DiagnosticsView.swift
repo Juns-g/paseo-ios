@@ -8,7 +8,7 @@ struct DiagnosticsView: View {
     var body: some View {
         Group {
             if store.log.isEmpty {
-                ContentUnavailableView("暂无日志", systemImage: "text.alignleft")
+                ContentUnavailableView("暂无日志", systemImage: "text.alignleft", description: Text("连接、切换线路和出错时会在这里留下记录。"))
             } else {
                 List(store.log.reversed()) { entry in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {

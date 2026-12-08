@@ -20,7 +20,7 @@ struct ChangesView: View {
             .navigationTitle("改动")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) { Button("完成") { dismiss() } }
+                ToolbarItem(placement: .topBarLeading) { Button(role: .close) { dismiss() } }
             }
             .task(id: mode) {
                 diff = nil  // never show the other mode's files under this one
@@ -39,7 +39,8 @@ struct ChangesView: View {
                 Button("重试") { Task { await load() } }.buttonStyle(.glass)
             }
         } else if status?.isGit == false {
-            ContentUnavailableView("不是 Git 仓库", systemImage: "externaldrive.badge.xmark")
+            ContentUnavailableView("不是 Git 仓库", systemImage: "externaldrive.badge.xmark",
+                                   description: Text("这个会话的目录没有 Git 记录，无法比较改动。"))
         } else if loading && diff == nil {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
