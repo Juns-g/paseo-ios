@@ -17,6 +17,8 @@ let package = Package(
         .package(url: "https://github.com/gonzalezreal/swift-markdown-ui", exact: "2.4.1"),
         // Already pinned through MarkdownUI; the native transcript parses Markdown with it directly.
         .package(url: "https://github.com/swiftlang/swift-cmark", exact: "0.9.0"),
+        // Terminal emulator for the terminal screen (iOS only).
+        .package(url: "https://github.com/migueldeicaza/SwiftTerm", exact: "1.99.6"),
     ],
     targets: [
         .target(
@@ -33,6 +35,7 @@ let package = Package(
                 "PaseoCore",
                 "PaseoMarkdownTheme",
                 .product(name: "MarkdownUI", package: "swift-markdown-ui"),
+                .product(name: "SwiftTerm", package: "SwiftTerm", condition: .when(platforms: [.iOS])),
             ]
         ),
         .target(

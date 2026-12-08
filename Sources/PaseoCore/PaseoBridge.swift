@@ -7,11 +7,24 @@ public final class PaseoBridge: @unchecked Sendable {
     private let runtime = JSRuntime()
     private var pending: [Int: CheckedContinuation<Data, Error>] = [:]
     private var nextRequest = 1
+    private let terminalBatch = TerminalStreamBatcher()
 
+    /// `onTerminal` gets terminal stream chunks on the main thread, batched per burst. They never
+    /// go through `onEvent`'s JSON channel (see `TerminalStreamBatcher`).
     public init(
         onEvent: @escaping @Sendable (BridgeEvent) -> Void,
-        onLog: @escaping @Sendable (String, String) -> Void = { _, _ in }
+        onLog: @escaping @Sendable (String, String) -> Void = { _, _ in },
+        onTerminal: @escaping @MainActor @Sendable (String, [TerminalChunk]) -> Void = { _, _ in }
     ) {
+        let batch = terminalBatch
+        runtime.onTerminal = { id, kind, data in
+            guard batch.append(TerminalChunk(kind: kind, data: data), for: id) else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    for (id, chunks) in batch.drain() { onTerminal(id, chunks) }
+                }
+            }
+        }
         runtime.onPost = { json in
             do {
                 onEvent(try JSONDecoder().decode(BridgeEvent.self, from: Data(json.utf8)))
@@ -247,7 +260,73 @@ public final class PaseoBridge: @unchecked Sendable {
             message: response.message, answers: response.answers, forSession: response.forSession ? true : nil))
     }
 
+    // MARK: - Terminals
+
+    public func listTerminals(cwd: String, workspaceId: String?) async throws -> [TerminalInfo] {
+        let reply: TerminalsReply = try await request("listTerminals", WorkspaceArgs(cwd: cwd, workspaceId: workspaceId))
+        return reply.terminals
+    }
+
+    public func createTerminal(cwd: String, workspaceId: String?, rows: Int?, cols: Int?) async throws -> TerminalInfo {
+        let reply: TerminalReply = try await request("createTerminal", CreateTerminalArgs(cwd: cwd, workspaceId: workspaceId, rows: rows, cols: cols))
+        return reply.terminal
+    }
+
+    /// Subscribes with a restore: the screen arrives as a `.restore` chunk, then live `.output`.
+    /// Attaching again replaces the earlier subscription (reconnects, route switches).
+    public func attachTerminal(_ terminalId: String, rows: Int?, cols: Int?) async throws {
+        try await perform("attachTerminal", AttachTerminalArgs(terminalId: terminalId, rows: rows, cols: cols))
+    }
+
+    public func detachTerminal(_ terminalId: String) async {
+        _ = try? await raw("detachTerminal", ["terminalId": terminalId])
+    }
+
+    public func killTerminal(_ terminalId: String) async throws {
+        try await perform("killTerminal", ["terminalId": terminalId])
+    }
+
+    /// Keystrokes, fire-and-forget (no reply hop), in order with other calls on the JS queue.
+    public func terminalInput(_ terminalId: String, _ text: String) {
+        runtime.queue.async { self.runtime.call("terminalInput", on: "__paseo", [terminalId, text]) }
+    }
+
+    public func terminalResize(_ terminalId: String, rows: Int, cols: Int) {
+        runtime.queue.async { self.runtime.call("terminalResize", on: "__paseo", [terminalId, rows, cols]) }
+    }
+
+    // MARK: - Files (read only)
+
+    public func listDirectory(cwd: String, path: String) async throws -> DirectoryListing {
+        try await request("listDirectory", ["cwd": cwd, "path": path])
+    }
+
+    public func readFile(cwd: String, path: String, maxBytes: Int) async throws -> FileContent {
+        let reply: FileReply = try await request("readFile", ImageArgs(cwd: cwd, path: path, maxBytes: maxBytes))
+        guard let data = Data(base64Encoded: reply.base64) else { throw BridgeError.runtime("文件数据无效") }
+        return FileContent(kind: reply.kind, mime: reply.mime, data: data)
+    }
+
+    public func downloadToken(cwd: String, path: String) async throws -> FileDownload {
+        try await request("downloadToken", ["cwd": cwd, "path": path])
+    }
+
+    /// The `host-overview` plugin's machine stats; throws when the daemon has no such plugin.
+    public func hostOverview() async throws -> HostOverview {
+        let reply: OverviewReply = try await request("hostOverview", [String: String]())
+        return reply.overview
+    }
+
     // MARK: - Plumbing
+
+    private struct OverviewReply: Decodable { var overview: HostOverview }
+
+    private struct TerminalsReply: Decodable { var terminals: [TerminalInfo] }
+    private struct TerminalReply: Decodable { var terminal: TerminalInfo }
+    private struct WorkspaceArgs: Encodable { var cwd: String; var workspaceId: String? }
+    private struct CreateTerminalArgs: Encodable { var cwd: String; var workspaceId: String?; var rows: Int?; var cols: Int? }
+    private struct AttachTerminalArgs: Encodable { var terminalId: String; var rows: Int?; var cols: Int? }
+    private struct FileReply: Decodable { var kind: String; var mime: String; var size: Int; var base64: String }
 
     private struct CountReply: Decodable { var count: Int }
     private struct AgentsReply: Decodable { var agents: [AgentSummary] }

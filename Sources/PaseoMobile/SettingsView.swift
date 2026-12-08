@@ -3,6 +3,8 @@ import SwiftUI
 import UIKit
 
 struct SettingsView: View {
+    /// False when pushed (the 更多 tab) rather than presented as a sheet.
+    var showsDone = true
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @AppStorage(Pref.theme) private var theme = ThemeChoice.system
@@ -34,8 +36,10 @@ struct SettingsView: View {
         }
         .navigationTitle("设置")
         .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button("完成") { dismiss() }
+            if showsDone {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
             }
         }
         .sheet(isPresented: $showsConnect) {

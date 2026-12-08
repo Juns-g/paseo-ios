@@ -14,6 +14,12 @@ interface NativeHost {
   utf8Encode(text: string): Uint8Array;
   utf8Decode(data: ArrayBuffer | ArrayBufferView): string;
   base64(data: ArrayBuffer | ArrayBufferView): string;
+  /**
+   * Terminal stream bytes straight to Swift (one native copy, no JSON or base64), off the
+   * timeline's event channel. `kind`: "output", "restore" (redraw from scratch) or "exit"
+   * (`data` is the reason as UTF-8, empty for a normal exit).
+   */
+  term(terminalId: string, kind: string, data: ArrayBuffer | ArrayBufferView): void;
 }
 
 export const native: NativeHost = (globalThis as any).__native;

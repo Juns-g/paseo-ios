@@ -15,6 +15,8 @@ final class JSRuntime: @unchecked Sendable {
     /// Called on `queue` with each reply: request id, error message, value JSON.
     var onReply: ((Int, String?, String) -> Void)?
     var onLog: ((String, String) -> Void)?
+    /// Called on `queue` with terminal stream bytes: terminal id, kind ("output", "restore", "exit"), bytes.
+    var onTerminal: ((String, String, Data) -> Void)?
 
     private var context: JSContext?
     private var timers: [Int: DispatchWorkItem] = [:]
@@ -115,6 +117,11 @@ final class JSRuntime: @unchecked Sendable {
             JSBytes(value)?.data().base64EncodedString() ?? ""
         }
         define("base64", base64)
+        // Terminal output: one copy of the bytes, no JSON or base64, off the event channel.
+        let term: @convention(block) (String, String, JSValue) -> Void = { [weak self] id, kind, value in
+            self?.onTerminal?(id, kind, JSBytes(value)?.data() ?? Data())
+        }
+        define("term", term)
         return host
     }
 

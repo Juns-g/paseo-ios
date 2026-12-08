@@ -42,6 +42,10 @@ public final class HostSession {
     @ObservationIgnored private let cache: DiskCache
     @ObservationIgnored private var timelines: [String: TimelineModel] = [:]
     @ObservationIgnored private var openAgents: Set<String> = []
+    /// Terminals on screen, by id; re-attached (with a restore) after every reconnect or route switch.
+    @ObservationIgnored private var terminalConnections: [String: TerminalConnection] = [:]
+    /// The started bridge, for keystrokes: they must leave in order, so no Task hop per key.
+    @ObservationIgnored private var startedBridge: PaseoBridge?
     @ObservationIgnored private var connectTask: Task<Void, Never>?
     /// Set by `stop()`; a stopped session never connects again (a new one replaces it).
     @ObservationIgnored private var stopped = false
@@ -166,6 +170,7 @@ public final class HostSession {
                 if Task.isCancelled || stopped {
                     if bridgeReady != nil {
                         bridgeReady = nil
+                        startedBridge = nil
                         await bridge.shutdown()
                     }
                     return
@@ -290,6 +295,8 @@ public final class HostSession {
             for agentId in openAgents {
                 _ = try? await bridge.openTimeline(agentId: agentId)
             }
+            // A new route is a new client: its terminals need subscribing again, with a restore.
+            for terminal in terminalConnections.values { Task { await attach(terminal) } }
         } catch {
             pinsTask.cancel()
             throw error
@@ -371,8 +378,11 @@ public final class HostSession {
         connection = .idle
         agentsAreLive = false
         server = nil
+        for terminal in terminalConnections.values { terminal.connectionLost() }
+        terminalConnections.removeAll()
         let bridge = bridgeReady
         bridgeReady = nil
+        startedBridge = nil
         Task {
             guard let bridge = try? await bridge?.value else { return }
             try? await bridge.disconnect()
@@ -391,14 +401,17 @@ public final class HostSession {
                 },
                 onLog: { [weak self] level, message in
                     DispatchQueue.main.async { MainActor.assumeIsolated { self?.record(level, message) } }
-                })
+                },
+                onTerminal: { [weak self] id, chunks in self?.terminalConnections[id]?.receive(chunks) })
             bridgeReady = Task {
                 try await bridge.start()
                 return bridge
             }
         }
         do {
-            return try await bridgeReady!.value
+            let bridge = try await bridgeReady!.value
+            startedBridge = bridge
+            return bridge
         } catch {
             bridgeReady = nil
             throw error
@@ -417,11 +430,16 @@ public final class HostSession {
             switch status {
             case "connecting" where connection != .connected: connection = .connecting
             case "connected":
+                let wasDown = connection != .connected
                 connection = .connected
                 failoverTask?.cancel()
+                // The SDK resubscribes on its own socket reconnect; attaching again makes sure the
+                // screen is restored even when that resubscribe was refused.
+                if wasDown { for terminal in terminalConnections.values { Task { await attach(terminal) } } }
             case "disconnected":
                 connection = .disconnected(error)
                 agentsAreLive = false
+                for terminal in terminalConnections.values { terminal.connectionLost() }
                 record("warn", "连接断开\(error.map { "：\($0)" } ?? "")")
                 scheduleFailover()
             default: break
@@ -813,6 +831,95 @@ public final class HostSession {
     func set(_ setting: PaseoBridge.AgentSetting, to id: String, for agent: AgentSummary) async throws {
         try await mutatingBridge().set(setting, to: id, for: agent.id)
     }
+
+    // MARK: - Terminals
+
+    public func listTerminals(cwd: String, workspaceId: String?) async throws -> [TerminalInfo] {
+        try await connectedBridge().listTerminals(cwd: cwd, workspaceId: workspaceId)
+    }
+
+    public func createTerminal(cwd: String, workspaceId: String?, rows: Int?, cols: Int?) async throws -> TerminalInfo {
+        try await mutatingBridge().createTerminal(cwd: cwd, workspaceId: workspaceId, rows: rows, cols: cols)
+    }
+
+    public func killTerminal(_ terminalId: String) async throws {
+        let bridge = try await mutatingBridge()
+        try await bridge.killTerminal(terminalId)
+        terminalConnections[terminalId]?.receive([.exit(nil)])
+    }
+
+    /// The live connection to a terminal (one per terminal; opening it again reuses it).
+    public func terminalConnection(_ terminal: TerminalInfo) -> TerminalConnection {
+        if let existing = terminalConnections[terminal.id] { return existing }
+        let connection = TerminalConnection(terminal: terminal, session: self)
+        terminalConnections[terminal.id] = connection
+        return connection
+    }
+
+    /// Subscribes (again) with a restore; output arrives through the bridge's terminal channel.
+    func attach(_ terminal: TerminalConnection) async {
+        guard terminalConnections[terminal.id] === terminal else { return }
+        guard connection == .connected, let bridge = try? await bridgeReady?.value else {
+            terminal.connectionLost()
+            return
+        }
+        terminal.attaching()
+        do {
+            try await bridge.attachTerminal(terminal.id, rows: terminal.size?.rows, cols: terminal.size?.cols)
+            terminal.attached()
+        } catch {
+            guard terminalConnections[terminal.id] === terminal else { return }
+            terminal.failed(error.localizedDescription)
+        }
+    }
+
+    /// Leaves the terminal running on the host; only this device stops watching it.
+    func detach(_ terminal: TerminalConnection) {
+        guard terminalConnections[terminal.id] === terminal else { return }
+        terminalConnections[terminal.id] = nil
+        Task { await (try? await bridgeReady?.value)?.detachTerminal(terminal.id) }
+    }
+
+    func terminalInput(_ terminalId: String, _ text: String) {
+        guard context.allowsMutations() else {
+            record("info", "只读模式：已跳过 terminalInput")
+            return
+        }
+        guard connection == .connected else { return }
+        startedBridge?.terminalInput(terminalId, text)
+    }
+
+    func terminalResize(_ terminalId: String, rows: Int, cols: Int) {
+        guard connection == .connected else { return }
+        startedBridge?.terminalResize(terminalId, rows: rows, cols: cols)
+    }
+
+    func terminalEnded(_ terminal: TerminalConnection) {
+        if terminalConnections[terminal.id] === terminal { terminalConnections[terminal.id] = nil }
+    }
+
+    // MARK: - Files (read only)
+
+    public func listDirectory(cwd: String, path: String) async throws -> DirectoryListing {
+        try await connectedBridge().listDirectory(cwd: cwd, path: path)
+    }
+
+    public func readFile(cwd: String, path: String, maxBytes: Int) async throws -> FileContent {
+        try await connectedBridge().readFile(cwd: cwd, path: path, maxBytes: maxBytes)
+    }
+
+    public func downloadToken(cwd: String, path: String) async throws -> FileDownload {
+        try await connectedBridge().downloadToken(cwd: cwd, path: path)
+    }
+
+    // MARK: - Overview (read only)
+
+    public func hostOverview() async throws -> HostOverview {
+        try await connectedBridge().hostOverview()
+    }
+
+    /// Where the file and terminal tabs can work on this host: its conversations' workspaces, newest first.
+    public var recentPlaces: [WorkspacePlace] { WorkspacePlace.recent(agents.values, hostID: host.id) }
 
     private func connectedBridge() async throws -> PaseoBridge {
         guard connection == .connected, let bridge = try await bridgeReady?.value else {

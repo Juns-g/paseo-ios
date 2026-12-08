@@ -369,10 +369,25 @@ function requireClient(): DaemonClient {
 
 type ClientOptions = { target: string; clientId: string; appVersion?: string; reconnect?: boolean };
 
+/**
+ * The HTTP origin of a direct route (`ws://h:p/ws` → `http://h:p`), where the daemon serves
+ * `/api/files/download?token=…` (self-authenticating). Relay routes have none.
+ */
+function httpOrigin(wsUrl: string): string | null {
+  const match = /^(wss?):\/\/([^/?#]+)/i.exec(wsUrl);
+  if (!match) return null;
+  const authority = match[2].replace(/^[^@]*@/, "");
+  return `${match[1].toLowerCase() === "wss" ? "https" : "http"}://${authority}`;
+}
+
+/** Candidate slot / active client → its direct HTTP origin, for file downloads. */
+const origins = new WeakMap<DaemonClient, string | null>();
+
 function makeClient({ target, clientId, appVersion, reconnect }: ClientOptions) {
   const host = parseHostTarget(target);
   if (host.kind !== "socket" || host.socketPath) throw new Error("仅支持 host:port、ws(s):// 或配对链接");
   const offer = host.offer;
+  const origin = offer ? null : httpOrigin(host.url);
   const next = new DaemonClient({
     url: host.url,
     clientId,
@@ -394,6 +409,7 @@ function makeClient({ target, clientId, appVersion, reconnect }: ClientOptions) 
     capabilities: CAPABILITIES,
     logger: silentLogger,
   } as any);
+  origins.set(next as DaemonClient, origin);
   return { client: next as DaemonClient, transport: offer ? "relay" : "direct" };
 }
 
@@ -518,6 +534,7 @@ async function disconnect() {
   stopStatus = null;
   // Release daemon-side subscriptions while the socket is still up; close() rejects in-flight RPCs.
   const releases = [...timelines.values()].map(closeTimelineState);
+  for (const terminalId of [...terminals.keys()]) releases.push(releaseTerminal(terminalId));
   if (directory) releases.push(directory.release());
   if (workspaceDirectory) releases.push(workspaceDirectory.release());
   timelines.clear();
@@ -1324,6 +1341,176 @@ async function respondToPermission(args: {
   return {};
 }
 
+// ---------------------------------------------------------------- terminals
+// Request shapes and the attach order (claim the size, then subscribe with a visible-snapshot
+// restore) follow the official app's terminal/runtime/terminal-stream-controller.ts and
+// terminal-restore-options.ts (Apache-2.0). Stream bytes go to Swift through `native.term`,
+// never through `emit` (the timeline's JSON event channel).
+
+const TERMINAL_SCROLLBACK_LINES = 500;
+const encoder = new TextEncoder();
+
+/** terminalId → its observation on the active client. */
+const terminals = new Map<string, { subscription: any }>();
+
+function shapeTerminal(t: any) {
+  return { id: t.id, name: t.name ?? "", title: t.title ?? null, cwd: t.cwd ?? null };
+}
+
+function serverFeatures(c: DaemonClient): any {
+  return (c.getLastServerInfoMessage() as any)?.features ?? {};
+}
+
+async function listTerminals({ cwd, workspaceId }: { cwd: string; workspaceId?: string }) {
+  const reply: any = await requireClient().listTerminals(cwd, undefined, workspaceId ? { workspaceId } : undefined);
+  return { terminals: (reply.terminals ?? []).map(shapeTerminal) };
+}
+
+async function createTerminal(args: { cwd: string; workspaceId?: string; rows?: number; cols?: number }) {
+  const reply: any = await requireClient().createTerminal(args.cwd, undefined, undefined, {
+    ...(args.workspaceId ? { workspaceId: args.workspaceId } : {}),
+    ...(args.rows && args.cols ? { size: { rows: args.rows, cols: args.cols } } : {}),
+  });
+  if (reply.error || !reply.terminal) throw new Error(reply.error ?? "无法创建终端");
+  return { terminal: shapeTerminal(reply.terminal) };
+}
+
+/** A daemon without restore modes (< v0.1.81) sends a cell grid; draw its text. */
+function gridToAnsi(state: any): Uint8Array {
+  const rows: any[][] = [...(state.scrollback ?? []), ...(state.grid ?? [])];
+  const text = rows.map((cells) => cells.map((c: any) => c?.char || " ").join("").replace(/\s+$/, "")).join("\r\n");
+  const row = (state.cursor?.row ?? 0) + 1;
+  const col = (state.cursor?.col ?? 0) + 1;
+  return encoder.encode(`${text}\x1b[${row};${col}H`);
+}
+
+/**
+ * Attaches (or re-attaches, after a reconnect or a route switch) to a terminal: every restore
+ * redraws it from scratch, then live output follows. The SDK re-sends the same request when its
+ * own socket reconnects, and that restore arrives the same way.
+ */
+async function attachTerminal({ terminalId, rows, cols }: { terminalId: string; rows?: number; cols?: number }) {
+  const c = requireClient();
+  await releaseTerminal(terminalId);
+  const features = serverFeatures(c);
+  const size = rows && cols ? { rows, cols } : null;
+  if (size) {
+    c.sendTerminalInput(terminalId, {
+      type: "resize",
+      ...size,
+      ...(features["terminal-size-ownership"] === true ? { intent: "claim" } : {}),
+    } as any);
+  }
+  const restore = features["terminal-restore-modes"] === true
+    ? { mode: "visible-snapshot" as const, scrollbackLines: TERMINAL_SCROLLBACK_LINES, ...(size ? { size } : {}) }
+    : undefined;
+  const subscription = c.observeTerminal(
+    terminalId,
+    (event: any) => {
+      if (terminals.get(terminalId)?.subscription !== subscription) return;
+      if (event.type === "output") native.term(terminalId, "output", event.data);
+      else if (event.type === "restore") native.term(terminalId, "restore", event.data);
+      else if (event.type === "snapshot") native.term(terminalId, "restore", gridToAnsi(event.state));
+    },
+    restore ? { restore } : undefined,
+  );
+  terminals.set(terminalId, { subscription });
+  subscription.subscribe({
+    snapshot: () => {},
+    update: (message: any) => {
+      if (message.type !== "terminal_stream_exit" || terminals.get(terminalId)?.subscription !== subscription) return;
+      terminals.delete(terminalId);
+      native.term(terminalId, "exit", encoder.encode(message.payload?.error ?? ""));
+    },
+  });
+  const payload: any = await subscription.ready;
+  if (payload?.error) {
+    if (terminals.get(terminalId)?.subscription === subscription) terminals.delete(terminalId);
+    void subscription.release().catch(() => {});
+    throw new Error(payload.error);
+  }
+  return {};
+}
+
+function releaseTerminal(terminalId: string): Promise<void> {
+  const entry = terminals.get(terminalId);
+  if (!entry) return Promise.resolve();
+  terminals.delete(terminalId);
+  return Promise.resolve(entry.subscription.release()).catch(() => {});
+}
+
+async function detachTerminal({ terminalId }: { terminalId: string }) {
+  await releaseTerminal(terminalId);
+  return {};
+}
+
+async function killTerminal({ terminalId }: { terminalId: string }) {
+  await releaseTerminal(terminalId);
+  const reply: any = await requireClient().killTerminal(terminalId);
+  if (reply?.success === false) throw new Error("终端没有结束");
+  return {};
+}
+
+/** Fire-and-forget, as the SDK's own send: no reply crosses back to Swift. */
+function terminalInput(terminalId: string, data: string) {
+  if (!client || !data) return;
+  client.sendTerminalInput(terminalId, { type: "input", data });
+}
+
+function terminalResize(terminalId: string, rows: number, cols: number) {
+  if (!client || !(rows > 0) || !(cols > 0)) return;
+  client.sendTerminalInput(terminalId, { type: "resize", rows, cols } as any);
+}
+
+// ---------------------------------------------------------------- files (read only)
+
+async function listDirectory({ cwd, path }: { cwd: string; path: string }) {
+  const d: any = await requireClient().listDirectory(cwd, path || ".");
+  return {
+    path: d.path ?? path,
+    entries: (d.entries ?? []).map((e: any) => ({
+      name: e.name,
+      path: e.path,
+      kind: e.kind,
+      size: typeof e.size === "number" ? e.size : null,
+      modifiedAt: stamp(e.modifiedAt),
+    })),
+  };
+}
+
+/** A whole file, capped at `maxBytes` (the daemon refuses a larger one). */
+async function readFile({ cwd, path, maxBytes }: { cwd: string; path: string; maxBytes: number }) {
+  const file = await requireClient().readFile(cwd, path, undefined, maxBytes, 0);
+  if (file.bytes.byteLength !== file.size) throw new Error("文件读取不完整");
+  return { kind: file.kind, mime: file.mime, size: file.size, base64: native.base64(file.bytes) };
+}
+
+/** A one-time download link; `url` only on a direct route (relay hosts read over the socket). */
+async function downloadToken({ cwd, path }: { cwd: string; path: string }) {
+  const c = requireClient();
+  const t: any = await c.requestDownloadToken(cwd, path);
+  if (t.error || !t.token) throw new Error(t.error ?? "无法获取下载链接");
+  const origin = origins.get(c) ?? null;
+  return {
+    fileName: t.fileName ?? null,
+    mimeType: t.mimeType ?? null,
+    size: t.size ?? null,
+    url: origin ? `${origin}/api/files/download?token=${encodeURIComponent(t.token)}` : null,
+  };
+}
+
+// ---------------------------------------------------------------- host overview (read only)
+
+/**
+ * Machine stats from the daemon's `host-overview` plugin (a built-in in the user's fork; other daemons
+ * don't have it and this rejects). Uses the SDK's existing public plugin RPC; no protocol change.
+ */
+async function hostOverview() {
+  const output: any = await requireClient().invokePluginRpc("host-overview", "host.overview", {});
+  if (!output || typeof output !== "object" || !output.host) throw new Error("这台主机没有概况插件");
+  return { overview: output };
+}
+
 const methods: Record<string, (args: any) => Promise<unknown>> = {
   connect,
   attempt,
@@ -1351,10 +1538,21 @@ const methods: Record<string, (args: any) => Promise<unknown>> = {
   worktreeOptions,
   checkoutStatus,
   checkoutDiff,
+  listTerminals,
+  createTerminal,
+  attachTerminal,
+  detachTerminal,
+  killTerminal,
+  listDirectory,
+  readFile,
+  downloadToken,
+  hostOverview,
   ...agentActions,
 };
 
 (globalThis as any).__paseo = {
+  terminalInput,
+  terminalResize,
   call(id: number, method: string, argsJson: string) {
     const fn = methods[method];
     Promise.resolve()

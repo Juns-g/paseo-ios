@@ -120,26 +120,22 @@ struct PaseoApp: App {
 struct RootView: View {
     @Environment(AppStore.self) private var store
     @Environment(Router.self) private var router
-    @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
         @Bindable var router = router
         if store.hosts.isEmpty {
             NavigationStack { ConnectView(isOnboarding: true) }
         } else {
-            // A regular width (iPad full screen, landscape or portrait, and wide windows) gets the
-            // sidebar; compact (iPhone, Slide Over, narrow windows) keeps the phone's stack. Both read
-            // `router.path`, so resizing keeps the open conversation.
-            Group {
-                if sizeClass == .regular {
-                    SplitRoot()
-                } else {
-                    NavigationStack(path: $router.path) {
-                        ConversationListView()
-                            .navigationDestination(for: AgentRef.self) { ConversationView(ref: $0) }
-                    }
-                }
+            // Four tabs, as MoRemote's shell: conversations, files, terminals, and the host overview with
+            // settings. The system's TabView: a bottom tab bar on iPhone; on iPad it adapts to a tab bar
+            // or a sidebar (`sidebarAdaptable`).
+            TabView(selection: $router.tab) {
+                Tab("对话", systemImage: "bubble.left.and.bubble.right", value: Router.Tab.chats) { ChatsRoot() }
+                Tab("文件", systemImage: "folder", value: Router.Tab.files) { ToolsTab(kind: .files) }
+                Tab("终端", systemImage: "apple.terminal", value: Router.Tab.terminal) { ToolsTab(kind: .terminal) }
+                Tab("更多", systemImage: "square.grid.2x2", value: Router.Tab.more) { MoreTab() }
             }
+            .tabViewStyle(.sidebarAdaptable)
             .sheet(isPresented: $router.showsSettings) {
                 NavigationStack { SettingsView() }
                     .presentationSizing(.form)
@@ -147,6 +143,26 @@ struct RootView: View {
             .sheet(item: $router.newConversation) { request in
                 NavigationStack { NewConversationView(request: request) }
                     .presentationSizing(.page)
+            }
+        }
+    }
+}
+
+/// The 对话 tab. A regular width (iPad full screen, landscape or portrait, and wide windows) gets the
+/// sidebar; compact (iPhone, Slide Over, narrow windows) keeps the phone's stack. Both read
+/// `router.path`, so resizing keeps the open conversation.
+private struct ChatsRoot: View {
+    @Environment(Router.self) private var router
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    var body: some View {
+        @Bindable var router = router
+        if sizeClass == .regular {
+            SplitRoot()
+        } else {
+            NavigationStack(path: $router.path) {
+                ConversationListView()
+                    .navigationDestination(for: AgentRef.self) { ConversationView(ref: $0) }
             }
         }
     }

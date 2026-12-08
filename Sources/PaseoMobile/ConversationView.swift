@@ -4,6 +4,8 @@ import SwiftUI
 struct ConversationView: View {
     let ref: AgentRef
     @Environment(AppStore.self) private var store
+    @Environment(Router.self) private var router
+    @Environment(\.isSplitLayout) private var isSplitLayout
     @State private var model: TimelineModel?
     /// Folds, steps and long prompts the user toggled away from their default.
     @State private var flipped: Set<String> = []
@@ -41,11 +43,18 @@ struct ConversationView: View {
         .navigationTitle(agent?.displayTitle ?? "会话")
         .navigationSubtitle(subtitle)
         .navigationBarTitleDisplayMode(.inline)
+        // On the phone the composer takes the bottom edge; the tab bar comes back with the list.
+        .toolbar(isSplitLayout ? .automatic : .hidden, for: .tabBar)
         .toolbar {
             if let agent {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu("更多", systemImage: "ellipsis") {
-                        Button("改动", systemImage: "plusminus") { showsChanges = true }
+                        Section {
+                            Button("改动", systemImage: "plusminus") { showsChanges = true }
+                            // Shortcuts to the 文件 / 终端 tabs, in this conversation's directory.
+                            Button("文件", systemImage: "folder") { router.openTool(.files, at: WorkspacePlace(agent: agent, hostID: ref.hostID)) }
+                            Button("终端", systemImage: "apple.terminal") { router.openTool(.terminal, at: WorkspacePlace(agent: agent, hostID: ref.hostID)) }
+                        }
                         AgentMenuItems(agent: agent)
                     }
                 }

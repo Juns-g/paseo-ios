@@ -157,6 +157,22 @@ final class Router {
     /// ⌘⌥← / ⌘⌥→: the list steps to the previous or next project (-1 or +1) and clears it.
     var projectStep: Int?
 
+    /// The app's top-level tabs.
+    enum Tab: Hashable { case chats, files, terminal, more }
+    var tab = Tab.chats
+    /// The host the files, terminal and overview tabs show; nil (or a host no longer enabled) means
+    /// the default host.
+    var toolsHostID: UUID?
+    /// The workspace the files and terminal tabs work in; nil means that host's most recent one.
+    var toolsPlace: WorkspacePlace?
+
+    /// A conversation's 文件 / 终端 shortcut: that tab, on the conversation's host and directory.
+    func openTool(_ tab: Tab, at place: WorkspacePlace) {
+        toolsHostID = place.hostID
+        toolsPlace = place
+        self.tab = tab
+    }
+
     /// A new conversation in the list's project scope, else anywhere.
     func newConversationInScope() {
         newConversation = .init(hostID: scope?.hostID, projectKey: scope?.projectKey)
@@ -164,6 +180,7 @@ final class Router {
 
     func open(_ ref: AgentRef) {
         path = [ref]
+        tab = .chats
     }
 
     /// A sub-agent from its parent's conversation: on the phone it goes on top (back returns to the

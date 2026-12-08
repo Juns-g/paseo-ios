@@ -40,6 +40,14 @@
 - **回到上次的会话：** 冷启动时重新打开上次看的会话（会话还在且没有归档时）。
 - **iPad：** 侧边栏 + 详情的分栏布局，居中的阅读栏，表单式弹窗，键盘快捷键。iPhone、侧拉和窄窗口仍是单栏。
 - **离线缓存：** 重新连接时，列表和每个会话最近的内容先从缓存显示。
+- **标签页：** 对话、文件、终端、更多（主机概况和设置），结构借鉴 MoRemote。后三个标签标题下可切换主机；文件和终端还可选择该主机上的
+  工作目录（按目录去重，默认最近活动的会话所在目录）。会话的 ⋯ › 文件／终端 直接跳到对应标签并定位到这个会话的目录。更多 显示连接、会话数，
+  守护进程带 `host-overview` 插件时还显示 CPU、内存、磁盘、运行时间、智能体 CLI 和版本。
+- **终端**（终端 标签）：工作区在守护进程上的终端，由 SwiftTerm 绘制。可以接入正在运行的终端（恢复屏幕内容）、
+  新建、结束（需确认）。键盘上方一行按键：Esc、Tab、Ctrl、方向键和 `| ~ / -`；iPad 可用实体键盘。断线重连或切换线路后
+  自动恢复；离开页面后终端仍在主机上运行。
+- **文件**（文件 标签）：只读浏览工作区目录。文件夹打开时才加载，有路径导航、文件夹在前、大小和修改时间。文本和代码
+  直接预览（等宽，最多前 1 MB），图片直接显示，其他文件用快速查看或分享。
 
 ## 状态与兼容性
 
@@ -51,7 +59,6 @@
   - 推送通知；
   - 发送文件，以及新建对话时附带图片；
   - 提交、暂存等 Git 操作（改动视图只读）；
-  - 终端和文件浏览；
   - 在上级会话里归档或解除子任务；
   - 删除标签（守护进程不支持删除）；
   - SSH 和 Unix socket 形式的主机地址；
@@ -166,7 +173,8 @@ python3 scripts/add-app-icon.py
 - [Monocode](https://github.com/hardbeat920/monocode)（MIT）：原生会话记录、列表行、运行提示、输入栏和卡片移植自它的原生移动端。
 - Swift 依赖：[swift-cmark](https://github.com/swiftlang/swift-cmark)、
   [swift-markdown-ui](https://github.com/gonzalezreal/swift-markdown-ui)、
-  [NetworkImage](https://github.com/gonzalezreal/NetworkImage)。
+  [NetworkImage](https://github.com/gonzalezreal/NetworkImage)、
+  [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm)（终端模拟器）。
 
 Paseo iOS 以 [Apache License 2.0](LICENSE) 授权。移植来的文件开头都注明了出处，所有来源和许可证全文见
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

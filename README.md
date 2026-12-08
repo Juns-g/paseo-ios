@@ -38,6 +38,19 @@ conversation.
 - **iPad:** a sidebar plus detail split view, a centred readable column, form sheets and keyboard
   shortcuts. iPhone, Slide Over and narrow windows use the single-column layout.
 - **Offline cache:** the list and the last rows of each conversation show at once while the app reconnects.
+- **Tabs:** 对话 (conversations), 文件 (files), 终端 (terminals) and 更多 (host overview and settings), with
+  the structure borrowed from MoRemote's shell. Each of the last three shows one host, switchable under its
+  title; files and terminals also pick one of that host's working directories (one per directory, the most recently active by default).
+  A conversation's ⋯ › 文件 / 终端 jumps to that tab in the conversation's directory. 更多 shows the
+  connection, conversation counts and, when the daemon has the `host-overview` plugin, CPU, memory, disk,
+  uptime, agent CLIs and versions.
+- **Terminals** (the 终端 tab): the workspace's daemon terminals, drawn by SwiftTerm. Attach
+  to a running one (its screen is restored), start a new one, end one (with a confirmation). An accessory row
+  has Esc, Tab, Ctrl, arrows and `| ~ / -`; a hardware keyboard works on iPad. After a reconnect or a route
+  switch the terminal is restored. Leaving the screen leaves it running on the host.
+- **Files** (the 文件 tab): browse the workspace's directory, read only. Folders load as they open, with a
+  breadcrumb, folders first, sizes and dates. Text and code preview inline (monospaced, the first 1 MB),
+  images inline, anything else through Quick Look or the share sheet.
 
 ## Status and compatibility
 
@@ -50,7 +63,6 @@ conversation.
   - push notifications;
   - sending images or files;
   - worktree isolation and a start branch for new conversations;
-  - terminals and a file browser;
   - archiving or detaching sub-agents from their parent;
   - removing labels (the daemon has no way to remove one);
   - SSH and Unix-socket host addresses;
@@ -179,8 +191,9 @@ the debug launch arguments and the read-only probe used to check the app against
 - [Monocode](https://github.com/hardbeat920/monocode) (MIT): the native transcript, list rows, running cues,
   composer and cards are adapted from its native mobile client.
 - Swift packages: [swift-cmark](https://github.com/swiftlang/swift-cmark),
-  [swift-markdown-ui](https://github.com/gonzalezreal/swift-markdown-ui) and
-  [NetworkImage](https://github.com/gonzalezreal/NetworkImage).
+  [swift-markdown-ui](https://github.com/gonzalezreal/swift-markdown-ui),
+  [NetworkImage](https://github.com/gonzalezreal/NetworkImage) and
+  [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) (the terminal emulator).
 
 Paseo iOS is licensed under the [Apache License 2.0](LICENSE). Adapted files say where they come from, and
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) has every source and licence text.

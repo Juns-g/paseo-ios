@@ -35,12 +35,12 @@ queue; Swift only provides the host APIs the SDK needs.
 - **The boundary.** Swift never parses raw protocol frames. `bridge.ts` exposes coarse async calls:
   - **reads:** connect / route attempts, listAgents, listPins, listArchived, openTimeline, loadOlder, ping,
     launchOptions, providers, readImage, fileSize, workspaceChoices, worktreeOptions, checkoutStatus,
-    checkoutDiff;
+    checkoutDiff, listTerminals, attachTerminal / detachTerminal, listDirectory, readFile, downloadToken;
   - **writes:** sendMessage, cancelAgent, respondToPermission, archiveAgent, unarchiveAgent, deleteAgent,
     renameAgent, renameWorkspace, addLabels, setPinned, markRead, markUnread, setMode, setModel,
     setThinking, createConversation (optionally joining a workspace, or on an existing or new worktree;
-    the idempotency key comes from the phone, one per send). sendMessage and createConversation carry
-    images.
+    the idempotency key comes from the phone, one per send), createTerminal, killTerminal, and terminal
+    keystrokes. sendMessage and createConversation carry images.
 
   The bridge shapes list snapshots, pin sets, timeline resets and live deltas into JSON events pushed to
   Swift. State travels only on this one ordered event channel, and replies only say "done", so a later
@@ -54,6 +54,48 @@ queue; Swift only provides the host APIs the SDK needs.
   assistant/reasoning chunks concatenate; a tool call's lifecycle merges). They are flushed to Swift every
   100 ms; directory updates every 250 ms. A seq gap, a new epoch, a replace notice or a reconnect reloads
   the tail.
+
+## Terminals and files
+
+The app's root is a system `TabView` (`.sidebarAdaptable`, so iPad gets a tab bar or sidebar on its own):
+对话 (the list and conversation screens, unchanged, including the iPad split view), 文件, 终端 and 更多.
+The last three show one host (`Router.toolsHostID`, else the default host), switched under the title.
+文件 and 终端 work in one `WorkspacePlace` (`Router.toolsPlace`, else the host's most recent;
+`WorkspacePlace.recent` lists the directories of the host's live conversations, one per directory, newest first, each carrying its newest conversation's workspace for new terminals; unit-tested). A
+conversation's ⋯ › 文件 / 终端 sets both and switches tab (`Router.openTool`), the same views. 更多 shows
+the connection and conversation counts, plus the `host-overview` plugin's machine stats when the daemon
+has it (`invokePluginRpc("host-overview", "host.overview", {})`, the SDK's existing plugin RPC, polled
+every 5 s while shown; daemons without it show the basics only), and settings.
+The terminal screen and a conversation on the phone hide the tab bar.
+
+- **Terminal stream, off the event channel.** Output never goes through `__native.post` (JSON, ordered
+  with the timeline). The bridge's terminal observer hands each frame's bytes to `__native.term(id, kind,
+  bytes)`: one native copy, no JSON or base64. `TerminalStreamBatcher` (unit-tested) collects chunks on the
+  JS queue and hops to the main thread once per burst, merging adjacent output; a restore drops what was
+  still pending for that terminal. Keystrokes and resizes go the other way as direct calls
+  (`__paseo.terminalInput` / `terminalResize`) with no reply, queued in order on the JS queue.
+- **Attach, as the official app** (`terminal-stream-controller.ts`): claim the size (`resize` with intent
+  `claim` when the daemon has `terminal-size-ownership`), then subscribe with a `visible-snapshot` restore
+  of 500 scrollback lines (`terminal-restore-modes`; older daemons send a cell grid, drawn as plain text).
+  Each restore resets SwiftTerm (RIS) and feeds the screen. A terminal on screen is attached again, with a
+  restore, after the host reconnects and after a route switch (a new SDK client). Leaving the screen
+  releases the subscription; the terminal keeps running. Ending one asks first.
+- **Workspace-owned terminals.** Newer daemons require a `workspaceId` to create a terminal (they fall back
+  to looking one up from the `cwd`); the conversation's workspace is sent.
+- **Keys.** SwiftTerm handles the software and hardware keyboards (iPad). The accessory row (`TerminalKey`,
+  unit-tested) sends Esc, Tab, arrows and `| ~ / -`; Ctrl is a latch on SwiftTerm's `controlModifier`, so it
+  applies to the next typed key. SwiftTerm doesn't expose DECCKM, so `CursorKeyModeTracker` (unit-tested)
+  follows `CSI ? 1 h/l` and RIS in the output, across chunks, for the row's arrow keys.
+- **Files** (`FilePath`, `Breadcrumb`, `FileEntry.sorted`, `ByteCount`, `FilePreviewKind`, unit-tested).
+  Listing is the daemon's read-only file explorer, one folder at a time, cached while the browser is open;
+  paths are relative to the workspace directory. Text and code (by name) read up to 1 MB and show in a
+  monospaced, selectable text view; a larger text file (up to 8 MB) shows its first 1 MB. Images decode up
+  to 20 MB. Anything else, and 分享 for any file, makes a local copy: over HTTP from the daemon's
+  self-authenticating `/api/files/download?token=…` on a direct route, otherwise (relay, or HTTP refused)
+  through the socket's `readFile`, up to 32 MB. The copy opens in Quick Look or the share sheet and is
+  deleted when the preview closes. Nothing is written, renamed, deleted or uploaded.
+- **Read-only sessions** (`-PaseoOpen`): creating or ending a terminal and keystrokes are refused like any
+  other write; attaching, listing and reading files still work.
 
 ## Conversation screen
 
@@ -232,6 +274,7 @@ phase and `ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon`. Xcode then compiles `A
 | `AbortController` / `AbortSignal`, `EventTarget` / `Event` | SDK options and subscriptions | Minimal implementations |
 | `atob` / `btoa`, `performance.now`, `queueMicrotask`, `console` | Miscellaneous | Pure JS, or forwarded to the Swift log |
 | `__native.base64` | Image bytes on their way to Swift | One native copy instead of a per-character JS loop |
+| `__native.term` | Terminal output and restores on their way to Swift | Bytes copied once into `Data`, batched to the main thread per burst (not an SDK need; the bridge's own channel) |
 
 The SDK's 10 MB zod-aot validator is replaced by **the same official runtime Zod schema**
 (`js/src/ws-outbound-validation.ts`). Validation is not relaxed, and the bundle shrinks from 5.1 MB to
@@ -248,9 +291,11 @@ Resources/               Assets.xcassets with the app icon
 scripts/add-app-icon.py  adds the asset catalog to the generated Xcode project
 Sources/PaseoCore        JSRuntime, WebSocketHost, PaseoBridge, models, AppStore, HostSession, HostStore,
                          host routes, TimelineBuffer / TimelineGrouping, TranscriptMarkdown / TranscriptProjection,
-                         ListArrangement, sub-agents, follow-up queue, images, DiskCache
+                         ListArrangement, sub-agents, follow-up queue, images, DiskCache, terminals
+                         (TerminalConnection, stream batching, keys) and file-browser paths
 Sources/PaseoMobile      views: list, conversation, native transcript (Transcript*.swift, NativeTranscriptView),
-                         composer and cards, new conversation, settings, host details, image viewer
+                         composer and cards, new conversation, settings, host details, image viewer,
+                         tabs and the host overview (ToolTabs), terminals (TerminalViews, SwiftTerm), file browser
 Sources/PaseoMarkdownTheme  MarkdownUI theme (Swift 5 mode; DEBUG baseline only)
 Sources/paseo-probe      read-only checks against a real daemon (prints counts and timings only)
 Tests/PaseoCoreTests     unit tests for PaseoCore
@@ -311,17 +356,21 @@ PASEO_PAIRING="$(paseo daemon pair --json | python3 -c 'import json,sys;print(js
 | `--race-file <file>` | Races the `--direct` address (as LAN) against the pairing link in the file (as relay), as host routes do, then lists agents on the winner |
 | `--projects` | The list's project switcher: projects in order with their row, running, waiting and unread counts, and the rows each project's scope shows |
 | `--images <title>` | For the conversation whose title contains `<title>`: its Markdown images through the app's own pipeline (resolve, read, decode), plus the too-large path |
+| `--files <dir>` | The file browser's reads in `<dir>`: listing, one sub-folder, one text file, a download token and (direct routes) the HTTP download compared with the socket read. Read-only |
+| `--terminal-roundtrip <dir> [--workspace <id>]` | **Writes one terminal:** lists terminals, creates one in `<dir>` (newer daemons need the workspace it belongs to), echoes a marker, reads it back, re-attaches (the restore must hold the marker), then kills that terminal. Touches no other terminal |
 
 ## Status
 
 | Area | State |
 | --- | --- |
 | JS bundle (esbuild IIFE, about 870 KB) | ✅ |
-| PaseoCore unit tests (macOS) | ✅ 146 tests |
+| PaseoCore unit tests (macOS) | ✅ 165 tests |
 | iOS build and install | ✅ tested on an iPhone 17 Pro (iOS 27) and an iPad Pro 11-inch (M5, iPadOS 27.2) |
 | List: pins, grouping / sort / filters / search, swipe actions, context menus, hiding, archived, sub-agent folding | ✅ |
 | Conversation: native transcript, folded work, live progress, Markdown, inline images, composer, mode / model / thinking, approval / question / error / usage-limit cards, turn details, steer / interrupt / queue | ✅ |
 | New conversation: host, project, agent profiles, provider / model / mode / thinking, first message | ✅ |
 | Hosts: several at once, LAN + relay routes per host, failover and switch-back | ✅ |
 | iPad: split view, readable column, sheets, keyboard shortcuts | ✅ |
-| Push notifications, sending images or files, worktree isolation and start branch, terminals, file browser, archiving or detaching sub-agents from the parent | ✗ not yet |
+| Terminals and read-only file browser | ✅ tried on an iPhone 17 Pro (terminal, Ctrl under Pinyin, files) |
+| Tabs (对话 / 文件 / 终端 / 更多), host and workspace switchers, host overview | 🟡 iOS build only, not yet tried on a device |
+| Push notifications, sending images or files, worktree isolation and start branch, archiving or detaching sub-agents from the parent | ✗ not yet |

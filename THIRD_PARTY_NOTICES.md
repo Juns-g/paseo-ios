@@ -19,7 +19,7 @@ will be replaced by an original icon.
 | --- | --- | --- | --- |
 | Monocode ([hardbeat920/monocode](https://github.com/hardbeat920/monocode)) | `mobile/` at 4323c0d, and `mobile/src/features/workspace/WorkspaceProvider.tsx` at b9ab506; `crates/mobile-link` from monocode-native cb04752a | MIT, Copyright (c) 2026 Nick | Native UIKit transcript (layout, rows, streaming reveal, follow/anchor scrolling), incremental Markdown projection, list rows and grouping, provider marks, terminal spinner, shimmer, composer, approval/question/error/limit cards, turn metrics sheet, empty new-session screen, relative time, project colours, per-appearance question tokens |
 | Monocode, Paseo fork | `Juns-g/monocode-paseo` (monocode-native) commits 98f900c1, 24630f8f, 66068faf, cb04752a, a18f3371 | MIT, Copyright (c) 2026 Nick and contributors | Paused follow-up queue, steer hint, seen-attention overlay and bounded attention clear, sub-agent titles and rename, cold-open loading line, model favourites and the single new-chat default, live workspace titles; new-conversation workspace choice (`crates/monocode-gpui/paseo-prototype/host-adapter.mjs` `workspaceChoices`/`create`, `worktrees.mjs` `validateWorktreeSpec`/`listProjectWorktrees`; `mobile/src/features/workspace/WorkspaceMenu.tsx`, `ComposerWorkspace.tsx`), read-only changes and diff view (`mobile/src/features/changes/ChangesView.tsx`, `DiffScreen.tsx`, `diffTheme.ts`), image attachment limits (`mobile/src/features/sessions/attachments.ts`, `Composer.tsx`), last opened conversation (`mobile/src/features/workspace/lastPlace.ts`); the list's project scope and switcher (`mobile/src/features/workspace/WorkspaceDrawer.tsx`, `ProjectScreen.tsx`, `ProjectPages.tsx`, `projectColors.ts`, `UnreadDot.tsx`, `lastPlace.ts`; desktop `src/app/shell/ProjectRail.tsx`, `src/features/projects/model/recents.ts`) |
-| Paseo ([getpaseo/paseo](https://github.com/getpaseo/paseo)) | `packages/app` (official app), `packages/protocol` | Apache-2.0, Copyright (c) 2025-present Mohamed Boudra | App icon (temporary, see above). Turn folding rule (`agent-stream/turn-collapse`), permission and question response shapes (`agent-stream/view.tsx`, `components/question-form-card*.ts(x)`), send behaviour and message queue (`composer/actions.ts`, `composer/input/state.ts`, `runtime/host-runtime.ts`), new-agent preferences (`create-agent-preferences/preferences.ts`), iPad sidebar width and readable content width (`stores/panel-store/state.ts`, `styles/theme.ts`), one host per daemon with several connections (`types/host-connection.ts`, `utils/connection-selection.ts`), Markdown image source resolution and read path (`components/markdown/image-source.ts`, `images.ts`, `assistant-image/file-acquisition.ts`, `utils/assistant-image-source.ts`, `file-explorer/preview-target.ts`), sub-agent parent rule, track and parent callout (`protocol/src/agent-labels.ts`, `utils/agent-snapshots.ts`, `subagents/track.tsx`, `panels/agent-tracks.tsx`; the bridge calls the SDK's `getParentAddressFromLabels` directly), new-conversation workspace and worktree requests and the `workspaceMultiplicity` gate (`composer/draft/workspace-tab.tsx`, `screens/new-workspace-screen.tsx`, `screens/new-workspace-picker-item.ts`), checkout status and diff shapes (`packages/protocol`), data semantics |
+| Paseo ([getpaseo/paseo](https://github.com/getpaseo/paseo)) | `packages/app` (official app), `packages/protocol` | Apache-2.0, Copyright (c) 2025-present Mohamed Boudra | App icon (temporary, see above). Turn folding rule (`agent-stream/turn-collapse`), permission and question response shapes (`agent-stream/view.tsx`, `components/question-form-card*.ts(x)`), send behaviour and message queue (`composer/actions.ts`, `composer/input/state.ts`, `runtime/host-runtime.ts`), new-agent preferences (`create-agent-preferences/preferences.ts`), iPad sidebar width and readable content width (`stores/panel-store/state.ts`, `styles/theme.ts`), one host per daemon with several connections (`types/host-connection.ts`, `utils/connection-selection.ts`), Markdown image source resolution and read path (`components/markdown/image-source.ts`, `images.ts`, `assistant-image/file-acquisition.ts`, `utils/assistant-image-source.ts`, `file-explorer/preview-target.ts`), sub-agent parent rule, track and parent callout (`protocol/src/agent-labels.ts`, `utils/agent-snapshots.ts`, `subagents/track.tsx`, `panels/agent-tracks.tsx`; the bridge calls the SDK's `getParentAddressFromLabels` directly), new-conversation workspace and worktree requests and the `workspaceMultiplicity` gate (`composer/draft/workspace-tab.tsx`, `screens/new-workspace-screen.tsx`, `screens/new-workspace-picker-item.ts`), checkout status and diff shapes (`packages/protocol`), terminal attach order (size claim, then a `visible-snapshot` restore) and the workspace-owned terminal requests (`terminal/runtime/terminal-stream-controller.ts`, `terminal-restore-options.ts`), the file browser's reads and the direct-route token download (`hooks/use-file-explorer-actions.ts`, `stores/download-store.ts`), data semantics |
 
 ### Swift packages
 
@@ -27,7 +27,10 @@ Fetched by Swift Package Manager at build time (`Package.resolved`) and linked i
 own licence: [swift-markdown-ui](https://github.com/gonzalezreal/swift-markdown-ui) 2.4.1 (MIT),
 [NetworkImage](https://github.com/gonzalezreal/NetworkImage) 6.0.1 (MIT), and
 [swift-cmark](https://github.com/swiftlang/swift-cmark) 0.9.0 (cmark-gfm; BSD-2-Clause and others, see its
-`COPYING`).
+`COPYING`), and [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) 1.99.6 (MIT, Copyright (c) 2019-2026
+Miguel de Icaza and the xterm.js authors; licence text below), which draws the terminal screen. SwiftTerm's
+manifest also resolves `swift-png`, `h` and `swift-argument-parser`; they are not linked into the iOS app
+(SwiftTerm uses them only on other platforms and for its command-line tools).
 
 ### Bundled JavaScript (`Sources/PaseoCore/Resources/paseo-bridge.js`)
 
@@ -285,6 +288,35 @@ Portions of this software are licensed as follows:
    limitations under the License.
 ```
 
+
+## SwiftTerm — MIT License
+
+```
+Copyright (c) 2019-2026 Miguel de Icaza (https://github.com/migueldeicaza)
+Copyright (c) 2017-2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
+Copyright (c) 2014-2016, SourceLair Private Company (https://www.sourcelair.com)
+Copyright (c) 2012-2013, Christopher Jeffrey (https://github.com/chjj/)
+Copyright (c) 2016 Ryan L McIntyre (Powerline Extra Symbols flame silhouette, https://github.com/ryanoasis/powerline-extra-symbols)
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
 
 ## zod — MIT License
 

@@ -10,6 +10,10 @@
 //   $P --pairing-env PASEO_PAIRING --images <title>   (Markdown images of one conversation, read-only)
 //   $P --direct 127.0.0.1:6767 --workspaces [project]   (workspace choices, worktrees, branches, diff counts; read-only)
 //   $P --direct 127.0.0.1:6767 --projects   (the project switcher's order and per-project counts; read-only)
+//   $P --direct 127.0.0.1:6767 --files <dir>   (the file browser's listing, a text read and a download link; read-only)
+//   $P --direct 127.0.0.1:6767 --terminal-roundtrip <dir>   (lists terminals, then creates ONE terminal in <dir>,
+//        echoes a marker through it, reads it back and kills that terminal; touches no other terminal;
+//        newer daemons also need --workspace <id>, the workspace the terminal belongs to)
 #if os(macOS)
 import Foundation
 import ImageIO
@@ -77,6 +81,9 @@ let newlyRunning = LockedBox<[String]>([])
 let agentList = LockedBox<[AgentSummary]>([])
 let firstListAt = LockedBox<ContinuousClock.Instant?>(nil)
 let tailRows = LockedBox<[TimelineRow]>([])
+/// Terminal output as the app receives it (main thread, batched), by terminal id.
+let terminalBytes = LockedBox<[String: Data]>([:])
+let terminalChunks = LockedBox<[String]>([])
 let bridge = PaseoBridge(
     onEvent: { event in
         switch event {
@@ -116,8 +123,90 @@ let bridge = PaseoBridge(
     onLog: { level, message in
         // SDK warnings carry no content; keep them visible for debugging.
         if level == "error" || level == "warn" { FileHandle.standardError.write(Data("[js \(level)] \(message)\n".utf8)) }
+    },
+    onTerminal: { id, chunks in
+        for chunk in chunks {
+            switch chunk {
+            case .output(let data):
+                terminalChunks.value.append("output(\(data.count))")
+                terminalBytes.value[id, default: Data()] += data
+            case .restore(let data):
+                terminalChunks.value.append("restore(\(data.count))")
+                terminalBytes.value[id] = data
+            case .exit(let reason):
+                terminalChunks.value.append("exit(\(reason ?? "normal"))")
+            }
+        }
     }
 )
+
+/// `--files <dir>`: the file browser's reads. Prints counts and names of the top level only.
+func probeFiles(_ cwd: String) async throws {
+    let started = ContinuousClock.now
+    let listing = try await bridge.listDirectory(cwd: cwd, path: FilePath.root)
+    let sorted = FileEntry.sorted(listing.entries)
+    print("[files] listed \(cwd) in \(ms(since: started)) ms: path=\(listing.path) entries=\(sorted.count) dirs=\(sorted.filter(\.isDirectory).count)")
+    for entry in sorted.prefix(8) {
+        print("  \(entry.isDirectory ? "d" : "-") \(entry.name) path=\(entry.path) size=\(entry.size.map(ByteCount.format) ?? "-") mtime=\(entry.modified.map { "\($0)" } ?? "-")")
+    }
+    if let folder = sorted.first(where: \.isDirectory) {
+        let sub = try await bridge.listDirectory(cwd: cwd, path: folder.path)
+        print("[files] \(folder.path): entries=\(sub.entries.count) first=\(sub.entries.first?.path ?? "-")")
+    }
+    if let text = sorted.first(where: { !$0.isDirectory && FilePreviewKind.classify($0.name) == .text && ($0.size ?? 0) < FilePreviewKind.textLimit }) {
+        let file = try await bridge.readFile(cwd: cwd, path: text.path, maxBytes: FilePreviewKind.textLimit)
+        print("[files] read \(text.name): kind=\(file.kind) mime=\(file.mime) bytes=\(file.data.count) utf8=\(String(data: file.data, encoding: .utf8) != nil)")
+        let link = try await bridge.downloadToken(cwd: cwd, path: text.path)
+        print("[files] download token: fileName=\(link.fileName ?? "-") size=\(link.size.map(String.init) ?? "-") url=\(link.url == nil ? "none (relay)" : "direct http")")
+        if let url = link.url.flatMap(URL.init(string:)) {
+            let (data, response) = try await URLSession.shared.data(from: url)
+            print("[files] http download: status=\((response as? HTTPURLResponse)?.statusCode ?? -1) bytes=\(data.count) same=\(data == file.data)")
+        }
+    }
+}
+
+/// `--terminal-roundtrip <dir>`: one terminal, created here and killed here.
+func terminalRoundTrip(_ cwd: String) async throws {
+    // Daemons since terminals became workspace-owned need a workspace; `--workspace <id>` names one
+    // (the terminal still starts in <dir>).
+    let workspace = value(after: "--workspace")
+    let before = try await bridge.listTerminals(cwd: cwd, workspaceId: workspace)
+    print("[terminal] terminals in \(cwd) (workspace \(workspace ?? "-")) before: \(before.count)")
+    let terminal = try await bridge.createTerminal(cwd: cwd, workspaceId: workspace, rows: 24, cols: 80)
+    print("[terminal] created id=\(terminal.id) name=\(terminal.name)")
+    do {
+        let attachStart = ContinuousClock.now
+        try await bridge.attachTerminal(terminal.id, rows: 24, cols: 80)
+        print("[terminal] attached in \(ms(since: attachStart)) ms")
+        try await Task.sleep(for: .milliseconds(800))
+        bridge.terminalResize(terminal.id, rows: 30, cols: 100)
+        let sent = ContinuousClock.now
+        bridge.terminalInput(terminal.id, "echo paseo-i1-ok\r")
+        var echoed = false
+        for _ in 0..<100 {
+            try await Task.sleep(for: .milliseconds(50))
+            let text = String(decoding: terminalBytes.value[terminal.id] ?? Data(), as: UTF8.self)
+            // The marker shows twice: the typed command and its output line.
+            if text.components(separatedBy: "paseo-i1-ok").count >= 3 { echoed = true; break }
+        }
+        print("[terminal] marker read back: \(echoed ? "yes" : "no") after \(ms(since: sent)) ms; chunks: \(terminalChunks.value.prefix(12).joined(separator: " "))\(terminalChunks.value.count > 12 ? " …(\(terminalChunks.value.count))" : "")")
+        let lines = String(decoding: terminalBytes.value[terminal.id] ?? Data(), as: UTF8.self)
+            .components(separatedBy: "\n").filter { $0.contains("paseo-i1-ok") }
+        for line in lines { print("  | \(line.replacingOccurrences(of: "\u{1B}", with: "␛").trimmingCharacters(in: .whitespacesAndNewlines).suffix(80))") }
+        // Re-attach as a reconnect does: the screen must come back as a restore.
+        terminalChunks.value = []
+        try await bridge.attachTerminal(terminal.id, rows: 30, cols: 100)
+        try await Task.sleep(for: .milliseconds(600))
+        let restored = String(decoding: terminalBytes.value[terminal.id] ?? Data(), as: UTF8.self).contains("paseo-i1-ok")
+        print("[terminal] re-attach: chunks \(terminalChunks.value.prefix(4).joined(separator: " ")); restore holds marker: \(restored ? "yes" : "no")")
+    } catch {
+        print("[terminal] error: \(error.localizedDescription)")
+    }
+    try await bridge.killTerminal(terminal.id)
+    try await Task.sleep(for: .milliseconds(300))
+    let after = try await bridge.listTerminals(cwd: cwd, workspaceId: workspace)
+    print("[terminal] killed; terminals in \(cwd) after: \(after.count) (ours listed: \(after.contains { $0.id == terminal.id } ? "yes" : "no")); exit chunk: \(terminalChunks.value.contains { $0.hasPrefix("exit") } ? "yes" : "no")")
+}
 
 /// `--race-file <path>`: the --direct target (as LAN) and the file's pairing link (as relay) connect side
 /// by side the way `HostSession` races routes (`RouteRace` over `attempt`, then `adopt`), then lists
@@ -191,6 +280,18 @@ do {
     let info = try await bridge.connect(target: target, clientId: "paseo-probe-\(UUID().uuidString)", appVersion: "0.1.0")
     let connected = ms(since: start)
     print("[\(label)] bundle loaded \(loaded) ms; connected \(connected) ms; transport=\(info.transport) daemon=\(info.version ?? "?")")
+    if let dir = value(after: "--files") {
+        try await probeFiles(dir)
+        try? await bridge.disconnect()
+        await bridge.shutdown()
+        exit(0)
+    }
+    if let dir = value(after: "--terminal-roundtrip") {
+        try await terminalRoundTrip(dir)
+        try? await bridge.disconnect()
+        await bridge.shutdown()
+        exit(0)
+    }
 
     let listStart = ContinuousClock.now
     try await bridge.listAgents()
