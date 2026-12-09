@@ -12,30 +12,31 @@ struct FileBrowserView: View {
     @State private var listings = DirectoryCache()
 
     var body: some View {
+        let isOnline = store.sessions[place.hostID]?.isOnline ?? false
         NavigationStack(path: $path) {
-            DirectoryView(place: place, folder: FilePath.root, listings: listings, onCrumb: open(crumb:))
-                .toolsChrome(title: "文件", place: place)
+            DirectoryView(place: place, folder: FilePath.root, listings: listings)
+                .toolsChrome(title: place.title, place: place)
                 .navigationDestination(for: FileRoute.self) { route in
                     switch route {
                     case .folder(let folder):
-                        DirectoryView(place: place, folder: folder, listings: listings, onCrumb: open(crumb:))
+                        DirectoryView(place: place, folder: folder, listings: listings)
                     case .file(let entry):
                         FilePreviewView(place: place, entry: entry)
                     }
                 }
         }
-        .task(id: store.sessions[place.hostID]?.connection == .connected) {
-            listings.session = store.sessions[place.hostID]
+        #if DEBUG
+        // Simulator screenshots of a folder's title: `-PaseoFolder docs/current`.
+        .onAppear {
+            if path.isEmpty, let folder = UserDefaults.standard.string(forKey: "PaseoFolder") {
+                path = [.folder(FilePath.normalized(folder))]
+            }
         }
-    }
-
-    /// A breadcrumb jumps back up to that folder.
-    private func open(crumb: String) {
-        let crumb = FilePath.normalized(crumb)
-        if crumb == FilePath.root {
-            path = []
-        } else if let index = path.firstIndex(of: .folder(crumb)) {
-            path = Array(path[...index])
+        #endif
+        // Back after a real outage (past the grace): shown folders refresh behind what they show.
+        .onChange(of: isOnline, initial: true) { _, online in
+            listings.session = store.sessions[place.hostID]
+            if online { listings.epoch += 1 }
         }
     }
 }
@@ -45,21 +46,31 @@ enum FileRoute: Hashable {
     case file(FileEntry)
 }
 
-/// Directory listings by folder, kept while the browser is open so going back is instant.
+/// Directory listings by folder, kept while the browser is open so going back is instant. A reload
+/// (pull to refresh, the host back from an outage) keeps the shown listing until the new one arrives,
+/// and keeps it if the reload fails.
 @Observable @MainActor
 final class DirectoryCache {
-    enum Listing { case loaded([FileEntry]), failed(String) }
-    var listings: [String: Listing] = [:]
+    var listings: [String: RetainedLoad<[FileEntry]>] = [:]
+    /// Bumped each time the host comes (back) online; a folder loaded in an older epoch reloads.
+    var epoch = 0
+    @ObservationIgnored private var loadedEpoch: [String: Int] = [:]
     @ObservationIgnored weak var session: HostSession?
+
+    func needsLoad(_ folder: String) -> Bool { listings[folder]?.value == nil || loadedEpoch[folder] != epoch }
 
     func load(_ folder: String, cwd: String) async {
         guard let session else { return }
+        let started = epoch
+        var listing = listings[folder] ?? RetainedLoad()
         do {
-            let listing = try await session.listDirectory(cwd: cwd, path: folder)
-            listings[folder] = .loaded(FileEntry.sorted(listing.entries))
+            let result = try await session.listDirectory(cwd: cwd, path: folder)
+            listing.succeed(FileEntry.sorted(result.entries))
+            loadedEpoch[folder] = started
         } catch {
-            listings[folder] = .failed(error.localizedDescription)
+            listing.fail(error.localizedDescription)
         }
+        listings[folder] = listing
     }
 }
 
@@ -67,27 +78,23 @@ private struct DirectoryView: View {
     let place: WorkspacePlace
     let folder: String
     let listings: DirectoryCache
-    let onCrumb: (String) -> Void
     @Environment(AppStore.self) private var store
 
-    private var isConnected: Bool { store.sessions[place.hostID]?.connection == .connected }
+    private var session: HostSession? { store.sessions[place.hostID] }
 
     var body: some View {
+        let isOnline = session?.isOnline ?? false
         titled
-            // Rows scroll under the trail, as under the bar. The root needs none: its workspace is
-            // in the title's subtitle.
-            .safeAreaBar(edge: .top, spacing: 0) {
-                if folder != FilePath.root { breadcrumb }
-            }
-            .task(id: isConnected) {
-                if isConnected, listings.listings[folder] == nil {
-                    listings.session = store.sessions[place.hostID]
+            .task(id: "\(isOnline)-\(listings.epoch)") {
+                if isOnline, listings.needsLoad(folder) {
+                    listings.session = session
                     await listings.load(folder, cwd: place.cwd)
                 }
             }
     }
 
-    /// The root's title is the tab's own (`toolsChrome`, large); a folder's is its name, inline.
+    /// The root's title is the tab's (`toolsChrome`: the workspace, the host under it); a folder's is
+    /// its name, with its path from the workspace under it. Both one line.
     @ViewBuilder
     private var titled: some View {
         if folder == FilePath.root {
@@ -95,13 +102,14 @@ private struct DirectoryView: View {
         } else {
             content
                 .navigationTitle(FilePath.name(of: folder))
+                .navigationSubtitle(FilePath.trail(folder, workspace: place.title))
                 .navigationBarTitleDisplayMode(.inline)
         }
     }
 
     @ViewBuilder
     private var content: some View {
-        switch listings.listings[folder] {
+        switch (listings.listings[folder] ?? RetainedLoad()).display(isOffline: session?.isOffline ?? true) {
         case .loaded(let entries):
             if entries.isEmpty {
                 ContentUnavailableView("空文件夹", systemImage: "folder", description: Text("这个文件夹里没有文件。"))
@@ -128,41 +136,17 @@ private struct DirectoryView: View {
             } actions: {
                 Button("重试") { Task { await listings.load(folder, cwd: place.cwd) } }.buttonStyle(.glass)
             }
-        case nil:
-            if isConnected {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ContentUnavailableView {
-                    Label("主机未连接", systemImage: "wifi.slash")
-                } description: {
-                    Text("连上主机后会列出这个文件夹。")
-                } actions: {
-                    Button("重新连接") { store.sessions[place.hostID]?.reconnectIfNeeded() }
-                        .buttonStyle(.glassProminent)
-                }
+        case .offline:
+            ContentUnavailableView {
+                Label("主机未连接", systemImage: "wifi.slash")
+            } description: {
+                Text("连上主机后会列出这个文件夹。")
+            } actions: {
+                Button("重新连接") { session?.reconnectIfNeeded() }
+                    .buttonStyle(.glassProminent)
             }
-        }
-    }
-
-    private var breadcrumb: some View {
-        let trail = Breadcrumb.trail(for: folder, rootTitle: FilePath.name(of: place.cwd))
-        return ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(Array(trail.enumerated()), id: \.element.path) { index, crumb in
-                        if index > 0 { Image(systemName: "chevron.compact.right").foregroundStyle(.tertiary) }
-                        let isLast = index == trail.count - 1
-                        Button(crumb.title) { onCrumb(crumb.path) }
-                            .font(.footnote.weight(isLast ? .semibold : .regular))
-                            .foregroundStyle(isLast ? .primary : .secondary)
-                            .disabled(isLast)
-                            .id(crumb.path)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-            }
-            .onAppear { proxy.scrollTo(trail.last?.path, anchor: .trailing) }
+        case .loading:
+            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 }

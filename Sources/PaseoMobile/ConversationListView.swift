@@ -83,7 +83,8 @@ struct ConversationListView: View {
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "搜索标题、项目或标签")
         .searchFocused($searchFocused)
         .onChange(of: router.searchRequests) { searchFocused = true }
-        .safeAreaInset(edge: .top, spacing: 0) { ConnectionBanner() }
+        // Over the rows, not above them: a host dropping never moves the list.
+        .overlay(alignment: .top) { ConnectionBanner() }
         // The project rail across the top, as a bar (rows blur under it); search looks through every
         // project, so it steps aside then.
         .safeAreaBar(edge: .top, spacing: 0) {

@@ -39,9 +39,9 @@ struct ToolsTab: View {
                         ContentUnavailableView {
                             Label("没有可用的工作区", systemImage: "folder.badge.questionmark")
                         } description: {
-                            Text(session.connection == .connected
+                            Text(session.isOnline || !session.isOffline
                                  ? "这台主机上还没有会话。新建一个对话后，它的目录会出现在这里。"
-                                 : "正在连接 \(session.host.name)…")
+                                 : "\(session.host.name) 未连接。")
                         } actions: {
                             Button("新建对话") {
                                 router.toolsHostID = session.id
@@ -70,6 +70,7 @@ struct ToolsTab: View {
                         .buttonStyle(.glassProminent)
                 }
                 .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
             }
         }
     }
@@ -84,15 +85,14 @@ struct ToolsTab: View {
 }
 
 extension View {
-    /// The tool tabs' title: the system's own title (large, folding into the bar on scroll, as the
-    /// conversation list), "主机 · 工作区" as its subtitle, and the switchers in its title menu.
+    /// The tool tabs' title bar, one line: `title` (the workspace's folder, or 概况) with the host's
+    /// name as its subtitle, and the system title menu (⌄) holding the workspace and host switchers.
+    /// Nothing in it follows the connection, conversation updates or loads, so it never moves.
     func toolsChrome(title: String, place: WorkspacePlace?) -> some View {
         modifier(ToolsChrome(title: title, place: place))
     }
 }
 
-/// Only the host's name and a coarse connection state reach the title bar, so it changes when they
-/// do and not on every conversation update, latency probe or new error text.
 private struct ToolsChrome: ViewModifier {
     let title: String
     let place: WorkspacePlace?
@@ -101,24 +101,18 @@ private struct ToolsChrome: ViewModifier {
 
     func body(content: Content) -> some View {
         let session = toolsSession(store, router)
-        let status = HostStatus(session?.connection)
         content
             .navigationTitle(title)
-            .navigationSubtitle(subtitle(host: session?.host.name, status: status))
+            .navigationSubtitle(session?.host.name ?? "没有主机")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbarTitleMenu {
                 if let place { WorkspaceMenu(current: place) }
                 HostMenu(currentID: session?.id)
             }
     }
-
-    /// The bar draws the subtitle in its own grey (a coloured dot came out grey too, reading as
-    /// "offline"), so the state is said in words, and only when the host isn't connected.
-    private func subtitle(host: String?, status: HostStatus) -> Text {
-        Text([host ?? "没有主机", status.words, place?.title].compactMap(\.self).joined(separator: " · "))
-    }
 }
 
-/// A host's connection as the tool tabs show it: words in the title's subtitle, a dot's colour elsewhere.
+/// A host's connection as a dot's colour (概况 › 状态).
 enum HostStatus: Equatable {
     case connected, connecting, offline, idle
 
@@ -128,16 +122,6 @@ enum HostStatus: Equatable {
         case .connecting: self = .connecting
         case .disconnected: self = .offline
         case .idle, nil: self = .idle
-        }
-    }
-
-    /// Said next to the host's name unless it's connected.
-    var words: String? {
-        switch self {
-        case .connected: nil
-        case .connecting: "连接中"
-        case .offline: "已断开"
-        case .idle: "未连接"
         }
     }
 
@@ -274,7 +258,7 @@ private struct HostOverviewSections: View {
         Section("连接") {
             LabeledContent("状态") {
                 HStack(spacing: 6) {
-                    Circle().fill(statusColor(session.connection)).frame(width: 7, height: 7)
+                    Circle().fill(session.isOnline ? .green : statusColor(session.connection)).frame(width: 7, height: 7)
                     Text(connectionText)
                 }
             }
@@ -282,7 +266,8 @@ private struct HostOverviewSections: View {
             if let version = session.server?.version { LabeledContent("守护进程", value: version) }
             if let latency = session.latencyMs { LabeledContent("延迟", value: "\(latency) ms") }
         }
-        .task(id: session.connection == .connected) { await poll() }
+        // Off the shown presence: a short drop neither restarts the poll nor clears what's shown.
+        .task(id: session.isOnline) { await poll() }
         HostRoutesSection(hostID: session.id)
         Section("会话") {
             let agents = Array(session.agents.values)
@@ -342,7 +327,8 @@ private struct HostOverviewSections: View {
     }
 
     private var connectionText: String {
-        switch session.connection {
+        if session.isOnline { return "已连接" }
+        return switch session.connection {
         case .connected: "已连接"
         case .connecting: "连接中…"
         case .idle: "未连接"
@@ -351,7 +337,7 @@ private struct HostOverviewSections: View {
     }
 
     private func poll() async {
-        guard session.connection == .connected else { return }
+        guard session.isOnline else { return }
         await session.measureLatency()
         while !Task.isCancelled {
             do {
@@ -360,7 +346,8 @@ private struct HostOverviewSections: View {
             } catch {
                 guard !Task.isCancelled else { return }
                 // Daemons without the plugin: show the basics above and stop asking.
-                if overview == nil {
+                // A drop mid-poll (not a missing plugin): keep what's shown, try again next round.
+                if overview == nil, session.connection == .connected {
                     overviewUnavailable = "这台主机没有提供机器概况（需要 host-overview 插件）。"
                     return
                 }

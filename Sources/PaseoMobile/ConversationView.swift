@@ -66,7 +66,7 @@ struct ConversationView: View {
                 }
             }
         }
-        .safeAreaInset(edge: .top, spacing: 0) { ConnectionBanner(hostID: ref.hostID) }
+        .overlay(alignment: .top) { ConnectionBanner(hostID: ref.hostID) }
         // A sub-agent says whose it is, and goes back there.
         .safeAreaInset(edge: .top, spacing: 0) {
             if let agent { ParentAgentPill(agent: agent) }

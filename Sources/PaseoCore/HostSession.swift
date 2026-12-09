@@ -8,7 +8,12 @@ public final class HostSession {
     public typealias Connection = AppStore.Connection
 
     public private(set) var host: HostConfig
-    public private(set) var connection: Connection = .idle
+    public private(set) var connection: Connection = .idle {
+        didSet { if connection != oldValue { updatePresence() } }
+    }
+    /// The connection as screens show it: drops shorter than `ConnectionPresence.grace` don't show.
+    public private(set) var presence = ConnectionPresence()
+    @ObservationIgnored private var presenceTask: Task<Void, Never>?
     /// The agent list came from the daemon on this connection (not only from the disk cache), so
     /// pending permissions are current and answerable.
     public private(set) var agentsAreLive = false
@@ -111,6 +116,27 @@ public final class HostSession {
         }
     }
 
+    /// Online through short drops (see `ConnectionPresence`): screens load and keep content off this.
+    public var isOnline: Bool { presence.isOnline }
+    /// Away past the grace: screens may say so.
+    public var isOffline: Bool { presence.isOffline }
+
+    private func updatePresence() {
+        var next = presence
+        let deadline = next.update(connected: connection == .connected, now: .now)
+        if next != presence { presence = next }
+        presenceTask?.cancel()
+        presenceTask = nil
+        guard let deadline else { return }
+        presenceTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+            guard !Task.isCancelled, let self else { return }
+            var settled = self.presence
+            settled.settle(now: .now)
+            if settled != self.presence { self.presence = settled }
+        }
+    }
+
     public var activeRoute: HostRoute? { host.routes.first { $0.id == activeRouteID } }
 
     /// Shows the cached list right away, then connects.
@@ -121,6 +147,21 @@ public final class HostSession {
     }
 
     // MARK: - Connection
+
+    /// The app is going to the background: routes still racing are dropped before iOS freezes the
+    /// runtime (a frozen attempt holds a socket open that never says hello; the daemon closes it with
+    /// 4001 after 15 s). The next foreground reconnects.
+    func suspendAttempts() {
+        guard connectTask != nil || upgradeTask != nil else { return }
+        let connecting = connection != .connected
+        connectTask?.cancel()
+        upgradeTask?.cancel()
+        upgradeTask = nil
+        failoverTask?.cancel()
+        routeGeneration += 1
+        if connecting { connection = .disconnected(nil) }
+        Task { try? await bridgeReady?.value.dropAttempts() }
+    }
 
     public func reconnectIfNeeded() {
         switch connection {
@@ -171,9 +212,13 @@ public final class HostSession {
         let generation = routeGeneration
         connection = .connecting
         record("info", routes.count > 1 ? "连接（\(routes.map(\.route.title).joined(separator: " / "))）" : "连接")
+        let replacing = activeRouteID != nil
         connectTask = Task {
             do {
                 let bridge = try await ensureBridge()
+                // One connection per host: the client being replaced (a dead route, a route given up on)
+                // would otherwise keep reconnecting with this app's client id while the new routes race.
+                if replacing { try? await bridge.disconnect() }
                 // Stopped while the runtime was starting. If `stop()` ran before this runtime existed it
                 // couldn't release it (bridgeReady was still nil then), so release it here.
                 if Task.isCancelled || stopped {
@@ -358,7 +403,7 @@ public final class HostSession {
     /// Tries every route once (设置 › 主机 › 测试线路) without touching the live connection.
     public func probeRoutes() async {
         guard let bridge = try? await bridgeReady?.value else { return }
-        let clientId = context.clientId
+        let clientId = ProbeIdentity.clientId(for: context.clientId)
         let appVersion = context.appVersion
         let expected = host.serverId
         await withTaskGroup(of: (UUID, RouteStatus).self) { group in
@@ -977,6 +1022,22 @@ public final class HostSession {
 
     /// Where the file and terminal tabs can work on this host: its conversations' workspaces, newest first.
     public var recentPlaces: [WorkspacePlace] { WorkspacePlace.recent(agents.values, hostID: host.id) }
+
+    #if DEBUG
+    /// `-PaseoFlapConnection YES` (simulator only): the connection drops for `down` and comes back,
+    /// over and over, as a flaky relay does; the bridge itself stays up.
+    public func debugFlapConnection(down: Duration = .milliseconds(1200), up: Duration = .milliseconds(1500)) {
+        Task { [weak self] in
+            while let self, !self.stopped {
+                try? await Task.sleep(for: up)
+                guard self.connection == .connected else { continue }
+                self.handle(.connection(status: "disconnected", error: "模拟抖动"))
+                try? await Task.sleep(for: down)
+                self.handle(.connection(status: "connected", error: nil))
+            }
+        }
+    }
+    #endif
 
     private func connectedBridge() async throws -> PaseoBridge {
         guard connection == .connected, let bridge = try await bridgeReady?.value else {

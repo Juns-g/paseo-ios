@@ -330,7 +330,7 @@ public final class AppStore {
         let bridge = PaseoBridge(onEvent: { _ in })
         try await bridge.start()
         do {
-            let info = try await bridge.probe(target: target, clientId: hostStore.clientId, appVersion: appVersion)
+            let info = try await bridge.probe(target: target, clientId: ProbeIdentity.clientId(for: hostStore.clientId), appVersion: appVersion)
             await bridge.shutdown()
             return info
         } catch {
@@ -410,7 +410,10 @@ public final class AppStore {
 
     /// Call when the app goes to the background.
     public func persist() {
-        for session in sessions.values { session.persist() }
+        for session in sessions.values {
+            session.persist()
+            session.suspendAttempts()
+        }
     }
 
     /// Pull to refresh: every host at once; a slow one doesn't hold up the others.

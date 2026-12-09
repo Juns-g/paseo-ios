@@ -1533,6 +1533,7 @@ const methods: Record<string, (args: any) => Promise<unknown>> = {
   attempt,
   adopt,
   dropAttempt: async (args: { slot: string }) => dropAttempt(args),
+  dropAttempts: async () => dropAttempts(),
   probe,
   disconnect,
   listAgents,

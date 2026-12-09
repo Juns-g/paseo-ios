@@ -168,7 +168,7 @@ struct HostRoutesSection: View {
             } footer: {
                 Text(footer(host))
             }
-            .task(id: session?.connection == .connected) {
+            .task(id: session?.isOnline == true) {
                 // Latency of every route once per visit: the live one by ping, the others by a test connect.
                 if session?.connection == .connected, host.routes.count > 1, session?.routeStatus.isEmpty == true {
                     await session?.probeRoutes()
@@ -189,7 +189,7 @@ struct HostRoutesSection: View {
 
     private func row(_ route: HostRoute, host: HostConfig) -> some View {
         let label = store.routeLabel(route)
-        let isActive = session?.activeRouteID == route.id && session?.connection == .connected
+        let isActive = session?.activeRouteID == route.id && session?.isOnline == true
         return HStack(spacing: 12) {
             Image(systemName: label.systemImage)
                 .foregroundStyle(isActive ? Color.accentColor : .secondary)

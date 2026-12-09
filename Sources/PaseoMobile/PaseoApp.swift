@@ -89,6 +89,12 @@ struct PaseoApp: App {
         if store.hosts.isEmpty, let host = defaults.string(forKey: "PaseoHost") {
             Task { _ = try? await store.addHost(input: host, name: "模拟器测试主机") }
         }
+        if defaults.bool(forKey: "PaseoFlapConnection") {
+            Task {
+                try? await Task.sleep(for: .seconds(4))
+                for session in store.sessions.values { session.debugFlapConnection() }
+            }
+        }
         switch target {
         case "settings": router.showsSettings = true
         case "new": router.newConversation = .init()

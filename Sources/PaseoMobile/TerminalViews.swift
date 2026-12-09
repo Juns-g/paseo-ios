@@ -9,8 +9,8 @@ import UIKit
 struct TerminalListView: View {
     let place: WorkspacePlace
     @Environment(AppStore.self) private var store
-    @State private var terminals: [TerminalInfo]?
-    @State private var failure: String?
+    /// Kept through drops and reloads (see `RetainedLoad`).
+    @State private var terminals = RetainedLoad<[TerminalInfo]>()
     @State private var creating = false
     @State private var path: [TerminalInfo] = []
     @State private var killing: TerminalInfo?
@@ -18,14 +18,16 @@ struct TerminalListView: View {
 
     private var session: HostSession? { store.sessions[place.hostID] }
     private var isConnected: Bool { session?.connection == .connected }
+    /// Connected, or only briefly away: loads key off this, so a drop doesn't reload or clear the list.
+    private var isOnline: Bool { session?.isOnline ?? false }
 
     var body: some View {
         NavigationStack(path: $path) {
             content
-                .toolsChrome(title: "终端", place: place)
+                .toolsChrome(title: place.title, place: place)
                 .toolbar {
                     // An empty list has its own 新建终端 button in the middle; + only joins it once there's a list.
-                    if terminals?.isEmpty == false {
+                    if terminals.value?.isEmpty == false {
                         ToolbarItem(placement: .topBarTrailing) {
                             Button("新建终端", systemImage: "plus") { Task { await create() } }
                                 .disabled(creating || !isConnected)
@@ -37,7 +39,7 @@ struct TerminalListView: View {
                     TerminalScreen(place: place, terminal: terminal) { killing = terminal }
                 }
         }
-        .task(id: isConnected) { if isConnected { await load() } }
+        .task(id: isOnline) { if isOnline { await load() } }
         .confirmationDialog("结束这个终端？", isPresented: .init(get: { killing != nil }, set: { if !$0 { killing = nil } }),
                             titleVisibility: .visible, presenting: killing) { terminal in
             Button("结束终端", role: .destructive) { Task { await kill(terminal) } }
@@ -53,7 +55,8 @@ struct TerminalListView: View {
 
     @ViewBuilder
     private var content: some View {
-        if let failure, terminals == nil {
+        switch terminals.display(isOffline: session?.isOffline ?? true) {
+        case .failed(let failure):
             ContentUnavailableView {
                 Label("无法读取终端", systemImage: "exclamationmark.triangle")
             } description: {
@@ -61,7 +64,7 @@ struct TerminalListView: View {
             } actions: {
                 Button("重试") { Task { await load() } }.buttonStyle(.glass)
             }
-        } else if let terminals {
+        case .loaded(let terminals):
             if terminals.isEmpty {
                 ContentUnavailableView {
                     Label("没有终端", systemImage: "apple.terminal")
@@ -88,7 +91,7 @@ struct TerminalListView: View {
                 }
                 .refreshable { await load() }
             }
-        } else if !isConnected {
+        case .offline:
             ContentUnavailableView {
                 Label("主机未连接", systemImage: "wifi.slash")
             } description: {
@@ -97,7 +100,7 @@ struct TerminalListView: View {
                 Button("重新连接") { session?.reconnectIfNeeded() }
                     .buttonStyle(.glassProminent)
             }
-        } else {
+        case .loading:
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -121,10 +124,9 @@ struct TerminalListView: View {
         do {
             // By directory: the daemon then lists every terminal under it, whichever conversation's
             // workspace it was made in (with a workspace id it lists only that workspace's).
-            terminals = try await session.listTerminals(cwd: place.cwd, workspaceId: nil)
-            failure = nil
+            terminals.succeed(try await session.listTerminals(cwd: place.cwd, workspaceId: nil))
         } catch {
-            failure = error.localizedDescription
+            terminals.fail(error.localizedDescription)
         }
     }
 
@@ -134,7 +136,7 @@ struct TerminalListView: View {
         defer { creating = false }
         do {
             let terminal = try await session.createTerminal(cwd: place.cwd, workspaceId: place.workspaceId, rows: nil, cols: nil)
-            terminals = (terminals ?? []) + [terminal]
+            if terminals.value == nil { terminals.succeed([terminal]) } else { terminals.modify { $0.append(terminal) } }
             path = [terminal]
         } catch where !BridgeError.isReadOnly(error) {
             actionError = error.localizedDescription
@@ -145,7 +147,7 @@ struct TerminalListView: View {
         guard let session else { return }
         do {
             try await session.killTerminal(terminal.id)
-            terminals?.removeAll { $0.id == terminal.id }
+            terminals.modify { $0.removeAll { $0.id == terminal.id } }
             if path.last == terminal { path.removeLast() }
         } catch where !BridgeError.isReadOnly(error) {
             actionError = error.localizedDescription

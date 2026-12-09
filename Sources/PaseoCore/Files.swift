@@ -105,6 +105,16 @@ public enum FilePath {
         return path.split(separator: "/").last.map(String.init) ?? path
     }
 
+    /// A folder's place in its workspace, as its title's subtitle: "example-workspace/docs/current". Deep
+    /// folders keep the workspace and the last two folders ("example-workspace/…/current/2026"), so the line
+    /// stays short and both ends stay readable.
+    public static func trail(_ path: String, workspace: String, maxParts: Int = 4) -> String {
+        let path = normalized(path)
+        let parts = [workspace] + (path == root ? [] : path.split(separator: "/").map(String.init))
+        guard parts.count > maxParts, maxParts >= 3 else { return parts.joined(separator: "/") }
+        return ([parts[0], "…"] + parts.suffix(maxParts - 2)).joined(separator: "/")
+    }
+
     /// The absolute path on the host, for display and copying.
     public static func absolute(_ path: String, in workspace: String) -> String {
         let path = normalized(path)

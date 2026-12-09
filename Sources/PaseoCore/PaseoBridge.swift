@@ -105,6 +105,11 @@ public final class PaseoBridge: @unchecked Sendable {
         _ = try? await raw("dropAttempt", ["slot": slot])
     }
 
+    /// Drops every attempt still connecting (the app is going to the background).
+    public func dropAttempts() async {
+        _ = try? await raw("dropAttempts", [String: String]())
+    }
+
     /// Connects once to learn which daemon `target` reaches, then closes.
     public func probe(target: String, clientId: String, appVersion: String) async throws -> ServerInfo {
         try await request("probe", ConnectArgs(target: target, clientId: clientId, appVersion: appVersion, reconnect: false))
