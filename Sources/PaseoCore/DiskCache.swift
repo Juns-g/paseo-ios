@@ -48,6 +48,15 @@ public struct DiskCache: Sendable {
         write(pins, "pins.json")
     }
 
+    /// The 用量 page's last read, shown while the host is offline.
+    public func loadUsage() -> HostUsage? {
+        read(HostUsage.self, "usage.json")
+    }
+
+    public func saveUsage(_ usage: HostUsage) {
+        write(usage, "usage.json")
+    }
+
     public func loadTimeline(agentId: String) -> TimelineBuffer? {
         read(TimelineBuffer.self, "timelines/\(fileName(agentId)).json")
     }

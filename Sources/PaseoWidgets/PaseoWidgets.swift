@@ -3,13 +3,15 @@ import PaseoLiveActivity
 import SwiftUI
 import WidgetKit
 
-// The widget extension: only the conversations' Live Activities (lock screen and Dynamic Island).
+// The widget extension: the conversations' Live Activities (lock screen and Dynamic Island) and the
+// home-screen status widget (StatusWidget.swift).
 // Packed by xtool as `PaseoWidgets.appex` inside the app (xtool.yml `extensions`).
 
 @main
 struct PaseoWidgetBundle: WidgetBundle {
     var body: some Widget {
         AgentActivityWidget()
+        StatusWidget()
     }
 }
 

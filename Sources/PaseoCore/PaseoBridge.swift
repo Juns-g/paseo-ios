@@ -322,6 +322,12 @@ public final class PaseoBridge: @unchecked Sendable {
         return reply.overview
     }
 
+    /// Each provider's quota usage (`supported` false on daemons too old to report it).
+    public func usageReports(forceRefresh: Bool = false) async throws -> HostUsage {
+        let reply: UsageReply = try await request("usageReports", ["forceRefresh": forceRefresh])
+        return HostUsage(supported: reply.supported, reports: reply.reports)
+    }
+
     /// Registers a push token with the daemon (no reply; the daemon leases it and a later register renews it).
     public func registerPushToken(_ token: String) async throws {
         try await perform("registerPushToken", ["token": token])
@@ -334,6 +340,7 @@ public final class PaseoBridge: @unchecked Sendable {
     // MARK: - Plumbing
 
     private struct OverviewReply: Decodable { var overview: HostOverview }
+    private struct UsageReply: Decodable { var supported: Bool; var reports: [UsageReport] }
 
     private struct TerminalsReply: Decodable { var terminals: [TerminalInfo] }
     private struct TerminalReply: Decodable { var terminal: TerminalInfo }
