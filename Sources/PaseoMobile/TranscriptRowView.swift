@@ -206,7 +206,7 @@ final class TranscriptCadence {
     var fade: Double { min(0.4, max(0.12, average * 3)) }
 }
 
-final class TranscriptRowView: UIView, UIScrollViewDelegate {
+final class TranscriptRowView: UIView, UIScrollViewDelegate, UIContextMenuInteractionDelegate {
     private static let streamed: Set<TranscriptRow.Kind> = [.text, .heading, .code, .table, .list, .quote]
     /// How long a word still being written is held back before it shows as is.
     private static let hold: Double = 0.15
@@ -235,6 +235,8 @@ final class TranscriptRowView: UIView, UIScrollViewDelegate {
     private var prepared: TranscriptTextLayout?
     var onTap: ((TranscriptTap) -> Void)?
     var onSelection: ((String) -> Void)?
+    /// The long-press menu for this row (nil: none, e.g. a fold or the live line).
+    var onMenu: ((TranscriptRowModel) -> UIMenu?)?
     /// An image row came on screen without its picture (not read yet, or its thumbnail was evicted).
     var onImageNeeded: ((String) -> Void)?
     private let imageView = UIImageView()
@@ -283,7 +285,8 @@ final class TranscriptRowView: UIView, UIScrollViewDelegate {
         shimmerBand.endPoint = CGPoint(x: 1, y: 0.5)
         shimmerBand.anchorPoint = .zero
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))))
-        addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(held(_:))))
+        // Long press: the system context menu, lifting just this row (see `menuPreview`).
+        addInteraction(UIContextMenuInteraction(delegate: self))
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -644,13 +647,78 @@ final class TranscriptRowView: UIView, UIScrollViewDelegate {
         shimmerBand.removeAllAnimations()
         onTap = nil
         onSelection = nil
+        onMenu = nil
         onHorizontalScroll = nil
         accessibilityElements = nil
         removeFromSuperview()
     }
 
-    @objc private func held(_ gesture: UILongPressGestureRecognizer) {
-        if gesture.state == .began, let model { onSelection?(model.source ?? model.id) }
+    // MARK: Context menu
+
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
+        guard let model, let menu = onMenu?(model) else { return nil }
+        return UIContextMenuConfiguration(identifier: model.id as NSString, previewProvider: nil) { _ in menu }
+    }
+
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction, configuration: UIContextMenuConfiguration,
+                                highlightPreviewForItemWithIdentifier identifier: any NSCopying) -> UITargetedPreview? {
+        menuPreview()
+    }
+
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction, configuration: UIContextMenuConfiguration,
+                                dismissalPreviewForItemWithIdentifier identifier: any NSCopying) -> UITargetedPreview? {
+        menuPreview()
+    }
+
+    /// Lifts only the pressed message: its bubble, card or picture when it has one, else the row's own
+    /// text, in a rounded shape. A row taller than ~45% of the window is cut to its top part.
+    private func menuPreview() -> UITargetedPreview? {
+        guard let model, window != nil else { return nil }
+        var rect: CGRect
+        var radius: CGFloat = 12
+        if model.kind == .image, !model.imageRect.isEmpty {
+            rect = model.imageRect
+        } else if let surface = model.surfaces.max(by: { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }),
+                  surface.rect.width > bounds.width * 0.3 {
+            rect = surface.rect
+            radius = max(surface.radius, 8)
+        } else if !model.cardRect.isEmpty {
+            rect = model.cardRect
+        } else {
+            rect = bounds.insetBy(dx: -6, dy: 0)
+        }
+        if model.group != nil { rect.origin.x = max(0, rect.origin.x - horizontal.contentOffset.x) }
+        let limit = max(120, (window?.bounds.height ?? 800) * 0.45)
+        if rect.height > limit { rect.size.height = limit }
+        let parameters = UIPreviewParameters()
+        parameters.visiblePath = UIBezierPath(roundedRect: rect, cornerRadius: radius)
+        parameters.backgroundColor = .systemBackground
+        return UITargetedPreview(view: self, parameters: parameters)
+    }
+
+    /// VoiceOver: the same items as the long-press menu, flattened (a submenu's items carry its title).
+    override var accessibilityCustomActions: [UIAccessibilityCustomAction]? {
+        get {
+            guard let model, let menu = onMenu?(model) else { return nil }
+            return Self.flatten(menu.children, prefix: nil)
+        }
+        set {}
+    }
+
+    private static func flatten(_ elements: [UIMenuElement], prefix: String?) -> [UIAccessibilityCustomAction] {
+        elements.flatMap { element -> [UIAccessibilityCustomAction] in
+            if let menu = element as? UIMenu {
+                let title = menu.title.isEmpty ? prefix : [prefix, menu.title].compactMap { $0 }.joined(separator: "：")
+                return flatten(menu.children, prefix: title)
+            }
+            guard let action = element as? UIAction else { return [] }
+            let name = [prefix, action.title].compactMap { $0 }.joined(separator: "：")
+            return [UIAccessibilityCustomAction(name: name) { _ in
+                action.performWithSender(nil, target: nil)
+                return true
+            }]
+        }
     }
 
     private func perform(_ action: TranscriptTap) {
@@ -710,7 +778,7 @@ final class TranscriptRowView: UIView, UIScrollViewDelegate {
             }
             ?? model.text.string
         accessibilityTraits = model.hits.isEmpty ? .staticText : .button
-        accessibilityHint = model.hits.first?.label ?? "长按以选择文本"
+        accessibilityHint = model.hits.first?.label ?? "长按显示菜单"
         if model.hits.count > 1 {
             accessibilityElements = model.hits.map { hit in
                 let element = TranscriptAccessibilityAction(accessibilityContainer: self)

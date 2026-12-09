@@ -254,6 +254,10 @@ public final class PaseoBridge: @unchecked Sendable {
         try await request("checkoutDiff", ["cwd": cwd, "mode": mode.rawValue])
     }
 
+    public func rewindAgent(agentId: String, messageId: String, mode: RewindMode) async throws {
+        try await perform("rewindAgent", ["agentId": agentId, "messageId": messageId, "mode": mode.rawValue])
+    }
+
     public func cancelAgent(agentId: String) async throws {
         try await perform("cancelAgent", ["agentId": agentId])
     }

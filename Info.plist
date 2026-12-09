@@ -18,7 +18,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>10</string>
+	<string>11</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSAppTransportSecurity</key>
@@ -28,6 +28,8 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Paseo 需要访问局域网以连接你电脑上的 Paseo 守护进程。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>长按对话里的图片选择“存储到相册”时，Paseo 会把这张图片添加到你的照片图库。</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 </dict>

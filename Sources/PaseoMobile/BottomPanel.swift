@@ -92,6 +92,7 @@ private struct Composer: View {
     @State private var identity = SendIdentity<SendInput>()
     /// The decision of the send `identity` holds, reused when it is retried.
     @State private var sentDecision: SendBehavior.Decision?
+    @State private var focusRequest = 0
 
     private struct SendInput: Hashable, Sendable {
         var text: String
@@ -127,6 +128,7 @@ private struct Composer: View {
                 flagsPlus: (contextUsage ?? 0) > 0.85,
                 alternateTitle: behavior.alternateTitle(isRunning: agent.isRunning, hasPendingPermission: !agent.pendingPermissions.isEmpty),
                 onAlternate: { send(alternate: true) },
+                focusRequest: focusRequest,
                 onSend: { send(alternate: false) },
                 onStop: stop
             ) {
@@ -151,6 +153,13 @@ private struct Composer: View {
                 images += result.added
                 if let problem = result.problem { failure = problem }
             }
+        }
+        // 编辑后重发 / a prompt restored after a rewind: into the field, never sent by itself.
+        .onChange(of: agent.ref.flatMap { store.composerFills[$0]?.id }, initial: true) {
+            guard let ref = agent.ref, let fill = store.composerFills[ref] else { return }
+            store.consumeComposerFill(ref, id: fill.id)
+            text = fill.apply(to: text)
+            focusRequest += 1
         }
         .task(id: agent.provider) {
             providers = (try? await store.session(for: agent)?.providers(cwd: agent.cwd)) ?? []

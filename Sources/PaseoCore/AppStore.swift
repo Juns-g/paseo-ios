@@ -782,6 +782,23 @@ public final class AppStore {
     }
     #endif
 
+    public func rewind(_ ref: AgentRef, to messageId: String, mode: RewindMode) async throws {
+        try await route(ref).rewind(ref.agentId, to: messageId, mode: mode)
+    }
+
+    /// Text handed to a conversation's composer (编辑后重发, or a prompt restored after a rewind); the
+    /// composer applies each request once, by id.
+    public private(set) var composerFills: [AgentRef: ComposerFill] = [:]
+
+    public func fillComposer(_ ref: AgentRef, text: String, reason: ComposerFill.Reason) {
+        composerFills[ref] = ComposerFill(text: text, reason: reason)
+    }
+
+    /// The composer took it.
+    public func consumeComposerFill(_ ref: AgentRef, id: UUID) {
+        if composerFills[ref]?.id == id { composerFills[ref] = nil }
+    }
+
     /// Stopping a turn also holds its queue: the next message waits for 继续.
     public func cancel(_ ref: AgentRef) async throws {
         let session = try route(ref)

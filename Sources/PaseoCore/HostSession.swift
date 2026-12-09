@@ -791,6 +791,12 @@ public final class HostSession {
         try await mutatingBridge().sendMessage(agentId: agentId, text: text, steer: steer, messageId: messageId, images: images)
     }
 
+    /// Rewinds to a prompt. A conversation rewind changes the timeline, so an open one is read again.
+    func rewind(_ agentId: String, to messageId: String, mode: RewindMode) async throws {
+        try await mutatingBridge().rewindAgent(agentId: agentId, messageId: messageId, mode: mode)
+        if mode != .files, openAgents.contains(agentId) { await open(agentId) }
+    }
+
     func cancel(_ agentId: String) async throws {
         try await mutatingBridge().cancelAgent(agentId: agentId)
     }

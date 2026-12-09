@@ -16,6 +16,8 @@ final class NativeTranscriptView: UIView, UIScrollViewDelegate {
     private static let anchorLift: CGFloat = 6
     var onTap: ((TranscriptTap) -> Void)?
     var onSelection: ((String) -> Void)?
+    /// A row's long-press menu (`TranscriptMenus`).
+    var onMenu: ((TranscriptRowModel) -> UIMenu?)?
     var onLoadOlder: (() -> Void)?
     /// An image row on screen needs its picture; called after layout, never during it.
     var onImageNeeded: ((String) -> Void)?
@@ -524,6 +526,7 @@ final class NativeTranscriptView: UIView, UIScrollViewDelegate {
                 self?.onTap?(action)
             }
             row.onSelection = { [weak self] id in self?.onSelection?(id) }
+            row.onMenu = { [weak self] model in self?.onMenu?(model) }
         }
         var held: [String: TranscriptRowView] = [:]
         for id in Array(visible.keys) where !keep.contains(id) {
@@ -581,25 +584,88 @@ final class NativeTranscriptView: UIView, UIScrollViewDelegate {
         return true
     }
 
-    /// Long press: the message in a sheet whose text can be selected.
-    func presentSelection(_ text: String) {
-        guard !text.isEmpty, active else { return }
+    /// 选择文本: the message in a sheet whose text can be selected (a form sheet on iPad).
+    func presentSelection(_ content: TranscriptSelection) {
+        guard !content.text.isEmpty, active else { return }
+        let controller = TranscriptSelectionController(content: content, fontSize: 16 * style.scale)
+        let navigation = UINavigationController(rootViewController: controller)
+        navigation.modalPresentationStyle = .formSheet
+        navigation.sheetPresentationController?.detents = [.medium(), .large()]
+        navigation.sheetPresentationController?.prefersGrabberVisible = true
+        present(navigation)
+    }
+
+    /// The share sheet, anchored on the row on iPad.
+    func presentShare(_ items: [Any], from row: TranscriptRowModel?) {
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        anchor(controller.popoverPresentationController, on: row)
+        present(controller)
+    }
+
+    /// An action sheet (回退 confirmation): one destructive choice and 取消.
+    func confirm(title: String, message: String, action: String, from row: TranscriptRowModel?, perform: @escaping () -> Void) {
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .actionSheet)
+        alert.addAction(UIAlertAction(title: action, style: .destructive) { _ in perform() })
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        anchor(alert.popoverPresentationController, on: row)
+        present(alert)
+    }
+
+    func presentFailure(_ title: String, _ message: String) {
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "好", style: .default))
+        present(alert)
+    }
+
+    /// The copy confirmation: a success tap and a short note under the header.
+    func confirmCopied(_ text: String) {
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        toast?.removeFromSuperview()
+        let label = PaddedLabel()
+        label.text = text
+        label.font = .systemFont(ofSize: 14, weight: .semibold)
+        label.textColor = .label
+        label.backgroundColor = .secondarySystemBackground
+        label.layer.cornerRadius = 16
+        label.layer.cornerCurve = .continuous
+        label.clipsToBounds = true
+        label.sizeToFit()
+        label.center = CGPoint(x: bounds.midX, y: top + 12 + label.bounds.height / 2)
+        label.alpha = 0
+        label.accessibilityTraits = .staticText
+        addSubview(label)
+        toast = label
+        UIAccessibility.post(notification: .announcement, argument: text)
+        UIView.animate(withDuration: 0.18) { label.alpha = 1 }
+        UIView.animate(withDuration: 0.25, delay: 1.3, options: []) { label.alpha = 0 } completion: { _ in
+            label.removeFromSuperview()
+        }
+    }
+
+    private var toast: UIView?
+
+    /// Presents from the controller hosting the transcript. A menu action runs while the context menu is
+    /// still going away, so a controller that is busy presenting is tried again for a moment.
+    private func present(_ controller: UIViewController, attempt: Int = 0) {
         var responder: UIResponder? = self
         while let current = responder, !(current is UIViewController) { responder = current.next }
-        guard let parent = responder as? UIViewController, parent.presentedViewController == nil else { return }
-        let controller = UIViewController()
-        let textView = UITextView()
-        textView.text = text
-        textView.font = .systemFont(ofSize: 16 * style.scale)
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.textContainerInset = UIEdgeInsets(top: 24, left: 20, bottom: 30, right: 20)
-        controller.view = textView
-        // A form sheet on iPad (a page sheet on iPhone, as before).
-        controller.modalPresentationStyle = .formSheet
-        controller.sheetPresentationController?.detents = [.medium(), .large()]
-        controller.sheetPresentationController?.prefersGrabberVisible = true
-        parent.present(controller, animated: true)
+        guard let parent = responder as? UIViewController, window != nil else { return }
+        if parent.presentedViewController == nil, !parent.isBeingPresented, !parent.isBeingDismissed {
+            parent.present(controller, animated: true)
+        } else if attempt < 10 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in self?.present(controller, attempt: attempt + 1) }
+        }
+    }
+
+    private func anchor(_ popover: UIPopoverPresentationController?, on row: TranscriptRowModel?) {
+        guard let popover else { return }
+        if let row, let view = visible[row.id] {
+            popover.sourceView = view
+            popover.sourceRect = view.bounds
+        } else {
+            popover.sourceView = self
+            popover.sourceRect = CGRect(x: bounds.midX, y: bounds.midY, width: 1, height: 1)
+        }
     }
 
     override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {

@@ -303,6 +303,8 @@ public struct AgentSummary: Codable, Hashable, Sendable, Identifiable {
     public var hostID: UUID?
     /// `paseo.parent-server-id`: the parent's daemon when it named one (absent means this host).
     public var parentServerId: String? = nil
+    /// What the provider can rewind: "conversation", "files", "both" (empty or nil: no rewind).
+    public var rewindModes: [String]? = nil
 
     /// Opening, sending and every action go to this conversation's own host.
     public var ref: AgentRef? { hostID.map { AgentRef(hostID: $0, agentId: id) } }
@@ -387,8 +389,11 @@ public struct TimelineRow: Codable, Hashable, Sendable, Identifiable {
     public var tool: ToolInfo?
     /// The daemon's canonical turn id, when the timeline has one.
     public var turnId: String?
+    /// User prompts: the id `agent.rewind.request` rewinds to.
+    public var messageId: String?
 
-    public init(id: String, seq: Int, kind: Kind, text: String, time: Double, tool: ToolInfo? = nil, turnId: String? = nil) {
+    public init(id: String, seq: Int, kind: Kind, text: String, time: Double, tool: ToolInfo? = nil, turnId: String? = nil,
+                messageId: String? = nil) {
         self.id = id
         self.seq = seq
         self.kind = kind
@@ -396,6 +401,7 @@ public struct TimelineRow: Codable, Hashable, Sendable, Identifiable {
         self.time = time
         self.tool = tool
         self.turnId = turnId
+        self.messageId = messageId
     }
 }
 

@@ -17,6 +17,8 @@ struct ComposerBar<PlusMenu: View>: View {
     /// What a long press on send does instead (queue, or send now), while a turn runs.
     var alternateTitle: String?
     var onAlternate: () -> Void = {}
+    /// Changing it puts the cursor in the field (text handed over from the transcript's menu).
+    var focusRequest = 0
     let onSend: () -> Void
     let onStop: () -> Void
     @ViewBuilder var plusMenu: () -> PlusMenu
@@ -43,6 +45,7 @@ struct ComposerBar<PlusMenu: View>: View {
                 .lineLimit(1...6)
                 .focused($isFocused)
                 .padding(.vertical, 7)
+                .onChange(of: focusRequest) { isFocused = true }
 
             trailingButton
         }

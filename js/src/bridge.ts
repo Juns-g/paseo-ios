@@ -107,6 +107,12 @@ function summarize({ agent, project }: Entry) {
     contextUsedTokens: agent.lastUsage?.contextWindowUsedTokens ?? null,
     contextMaxTokens: agent.lastUsage?.contextWindowMaxTokens ?? null,
     pendingPermissions: pending.map(summarizePermission),
+    // The provider's rewind support (official app: use-rewind-capabilities.ts `resolveRewindMenuItems`).
+    rewindModes: [
+      agent.capabilities?.supportsRewindConversation ? "conversation" : null,
+      agent.capabilities?.supportsRewindFiles ? "files" : null,
+      agent.capabilities?.supportsRewindBoth ? "both" : null,
+    ].filter(Boolean),
   };
 }
 
@@ -248,6 +254,7 @@ type Row = {
   text: string;
   time: number;
   turnId?: string;
+  messageId?: string;
   tool?: { name: string; kind: string; status: string; summary: string; detail: string; path?: string };
 };
 
@@ -286,7 +293,8 @@ function shapeRow(item: any, seq: number, time: number, turnId?: string): Row | 
   const base = { id: String(seq), seq, time, ...(turnId ? { turnId } : {}) };
   switch (item.type) {
     case "user_message":
-      return { ...base, kind: "user", text: item.text ?? "" };
+      // `messageId` is what `agent.rewind.request` names the prompt by.
+      return { ...base, kind: "user", text: item.text ?? "", ...(item.messageId ? { messageId: item.messageId } : {}) };
     case "assistant_message":
       return { ...base, kind: "assistant", text: item.text ?? "" };
     case "reasoning":
@@ -1300,6 +1308,12 @@ async function checkoutDiff({ cwd, mode }: { cwd: string; mode: "uncommitted" | 
   };
 }
 
+/** Rewinds to a prompt (`agent.rewind.request`); the SDK throws with the daemon's error when refused. */
+async function rewindAgent({ agentId, messageId, mode }: { agentId: string; messageId: string; mode: "conversation" | "files" | "both" }) {
+  await requireClient().rewindAgent(agentId, messageId, mode);
+  return {};
+}
+
 async function cancelAgent({ agentId }: { agentId: string }) {
   await requireClient().cancelAgent(agentId);
   return {};
@@ -1560,6 +1574,7 @@ const methods: Record<string, (args: any) => Promise<unknown>> = {
   pinnedAgents,
   sendMessage,
   cancelAgent,
+  rewindAgent,
   respondToPermission,
   ping,
   readImage,

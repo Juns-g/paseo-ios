@@ -64,7 +64,11 @@ struct TranscriptHost: UIViewRepresentable {
                 if case .ready? = images?.states[source] { onImage(source) } else { images?.retry(source) }
             }
         }
-        view.onSelection = { [weak view] id in view?.presentSelection(Self.text(for: id, in: model)) }
+        view.onSelection = { [weak view] id in
+            view?.presentSelection(TranscriptSelection(title: "选择文本", date: nil, text: Self.text(for: id, in: model)))
+        }
+        let menus = TranscriptMenus.Context(ref: ref, timeline: model, store: store, images: images, view: view)
+        view.onMenu = { row in TranscriptMenus.menu(for: row, in: menus) }
         var input = TranscriptInput(
             items: model.items(isLatestTurnOpen: isRunning), isRunning: isRunning, openByDefault: openByDefault,
             flipped: flipped, model: modelName, waiting: waiting, error: model.error,
@@ -124,6 +128,22 @@ final class TranscriptBench {
     static var simulatesSend: Bool { UserDefaults.standard.bool(forKey: "PaseoSimulateSend") }
 
     func firstContent(model: TimelineModel, markSent: (@MainActor () -> Void)? = nil) {
+        // `-PaseoMenuSample YES` (context-menu screenshots): a local prompt and a reply with a code block,
+        // shown only on this device, never sent.
+        if UserDefaults.standard.bool(forKey: "PaseoMenuSample"), !started {
+            started = true
+            Task {
+                try? await Task.sleep(for: .seconds(2))
+                let seq = (model.buffer.rows.last?.seq ?? 0) + 2
+                let now = Date().timeIntervalSince1970 * 1000
+                let prompt = TimelineRow(id: "menu-sample-prompt", seq: seq, kind: .user,
+                                         text: "把会话页换成原生渲染，顺便给我看一下核心调用。", time: now, messageId: "menu-sample")
+                let reply = TimelineRow(id: "menu-sample-reply", seq: seq + 1, kind: .assistant,
+                                        text: String(Self.sample.prefix(Self.sample.count / 4)), time: now)
+                override = TimelineModel.bench(agentId: model.agentId, rows: model.buffer.rows + [prompt, reply])
+            }
+            return
+        }
         if Self.simulatesSend, !started {
             started = true
             Task {
