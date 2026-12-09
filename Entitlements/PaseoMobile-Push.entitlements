@@ -7,5 +7,13 @@
 	     archive / export sets the value to "production" for TestFlight and App Store builds. -->
 	<key>aps-environment</key>
 	<string>development</string>
+	<!-- iCloud sync (CloudSync): host list and settings in iCloud key-value storage; host targets as
+	     synchronizable Keychain items. The App ID needs the iCloud capability (key-value storage). -->
+	<key>com.apple.developer.ubiquity-kvstore-identifier</key>
+	<string>$(TeamIdentifierPrefix)page.juns.paseo</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)page.juns.paseo</string>
+	</array>
 </dict>
 </plist>

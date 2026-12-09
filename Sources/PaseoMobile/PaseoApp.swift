@@ -9,6 +9,7 @@ struct PaseoApp: App {
         appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0")
     @State private var router = Router()
     @State private var actions = AgentActions()
+    @State private var cloudSync = CloudSync(cloud: NSUbiquitousKeyValueStore.default, settingKeys: Pref.synced)
     @AppStorage(Pref.theme) private var theme = ThemeChoice.system
     @AppStorage(Pref.conversationFontSize) private var fontSize = 17.0
     @AppStorage(Pref.autoReconnect) private var autoReconnect = true
@@ -24,6 +25,7 @@ struct PaseoApp: App {
                 .environment(store)
                 .environment(router)
                 .environment(actions)
+                .environment(cloudSync)
                 .environment(\.conversationFontSize, fontSize)
                 .preferredColorScheme(theme.colorScheme)
                 .modifier(AgentActionPrompts(actions: actions))
@@ -32,6 +34,11 @@ struct PaseoApp: App {
                     store.autoReconnect = autoReconnect
                     applyLaunchArguments()
                     store.start()
+                    // Automated (DEBUG) launches never touch the user's iCloud.
+                    if store.allowsMutations {
+                        cloudSync.onHostsChanged = { store.adoptSyncedHosts($0) }
+                        cloudSync.start()
+                    }
                     restoreLastPlace()
                     PushCenter.shared.start(store: store, router: router)
                     LiveActivityCenter.shared.start(store: store)
