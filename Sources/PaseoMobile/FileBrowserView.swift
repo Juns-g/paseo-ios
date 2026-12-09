@@ -73,16 +73,30 @@ private struct DirectoryView: View {
     private var isConnected: Bool { store.sessions[place.hostID]?.connection == .connected }
 
     var body: some View {
-        content
-            .navigationTitle(folder == FilePath.root ? "文件" : FilePath.name(of: folder))
-            .navigationBarTitleDisplayMode(.inline)
-            .safeAreaInset(edge: .top, spacing: 0) { breadcrumb }
+        titled
+            // Rows scroll under the trail, as under the bar. The root needs none: its workspace is
+            // in the title's subtitle.
+            .safeAreaBar(edge: .top, spacing: 0) {
+                if folder != FilePath.root { breadcrumb }
+            }
             .task(id: isConnected) {
                 if isConnected, listings.listings[folder] == nil {
                     listings.session = store.sessions[place.hostID]
                     await listings.load(folder, cwd: place.cwd)
                 }
             }
+    }
+
+    /// The root's title is the tab's own (`toolsChrome`, large); a folder's is its name, inline.
+    @ViewBuilder
+    private var titled: some View {
+        if folder == FilePath.root {
+            content
+        } else {
+            content
+                .navigationTitle(FilePath.name(of: folder))
+                .navigationBarTitleDisplayMode(.inline)
+        }
     }
 
     @ViewBuilder
@@ -104,6 +118,7 @@ private struct DirectoryView: View {
                 }
                 .listStyle(.plain)
                 .refreshable { await listings.load(folder, cwd: place.cwd) }
+                .debugAutoScroll(top: entries.first?.id, bottom: entries.last?.id)
             }
         case .failed(let message):
             ContentUnavailableView {
@@ -149,7 +164,6 @@ private struct DirectoryView: View {
             }
             .onAppear { proxy.scrollTo(trail.last?.path, anchor: .trailing) }
         }
-        .background(.bar)
     }
 }
 

@@ -4,7 +4,7 @@ import SwiftUI
 // The top-level tabs besides 对话: 文件, 终端 and 更多. Each shows one host (switchable under the
 // title); 文件 and 终端 also work in one of that host's workspaces (its conversations' directories).
 // The structure (tabs, a host switcher under each title) follows MoRemote's shell; the views are the
-// system's own (TabView, toolbar menus).
+// system's own (TabView, the navigation title with its subtitle and title menu).
 
 /// Which host the tool tabs show: the one picked there if it is still enabled, else the default host,
 /// else the first enabled one.
@@ -26,29 +26,38 @@ struct ToolsTab: View {
 
     var body: some View {
         if let session = toolsSession(store, router) {
-            if let place = currentPlace(on: session) {
-                // A different workspace is a fresh browser / terminal list (its own path and cache).
-                switch kind {
-                case .files: FileBrowserView(place: place).id(place.id)
-                case .terminal: TerminalListView(place: place).id(place.id)
-                }
-            } else {
-                NavigationStack {
-                    ContentUnavailableView {
-                        Label("没有可用的工作区", systemImage: "folder.badge.questionmark")
-                    } description: {
-                        Text(session.connection == .connected
-                             ? "这台主机上还没有会话。新建一个对话后，它的目录会出现在这里。"
-                             : "正在连接 \(session.host.name)…")
-                    } actions: {
-                        Button("新建对话") {
-                            router.toolsHostID = session.id
-                            router.newConversation = .init(hostID: session.id)
-                        }
-                        .buttonStyle(.glassProminent)
+            let place = currentPlace(on: session)
+            Group {
+                if let place {
+                    // A different workspace is a fresh browser / terminal list (its own path and cache).
+                    switch kind {
+                    case .files: FileBrowserView(place: place).id(place.id)
+                    case .terminal: TerminalListView(place: place).id(place.id)
                     }
-                    .toolsChrome(title: title, place: nil)
+                } else {
+                    NavigationStack {
+                        ContentUnavailableView {
+                            Label("没有可用的工作区", systemImage: "folder.badge.questionmark")
+                        } description: {
+                            Text(session.connection == .connected
+                                 ? "这台主机上还没有会话。新建一个对话后，它的目录会出现在这里。"
+                                 : "正在连接 \(session.host.name)…")
+                        } actions: {
+                            Button("新建对话") {
+                                router.toolsHostID = session.id
+                                router.newConversation = .init(hostID: session.id)
+                            }
+                            .buttonStyle(.glassProminent)
+                        }
+                        .toolsChrome(title: title, place: nil)
+                    }
                 }
+            }
+            // The most recent workspace is picked once and kept: otherwise every update of the host's
+            // conversations re-derived it (flickering the title bar, and jumping to another workspace
+            // when a different one became the most recent).
+            .onChange(of: place?.id, initial: true) {
+                if let place, router.toolsPlace?.hostID != session.id { router.toolsPlace = place }
             }
         } else {
             NavigationStack {
@@ -60,8 +69,7 @@ struct ToolsTab: View {
                     Button("管理主机") { router.showsSettings = true }
                         .buttonStyle(.glassProminent)
                 }
-                    .navigationTitle(title)
-                    .navigationBarTitleDisplayMode(.inline)
+                .navigationTitle(title)
             }
         }
     }
@@ -76,13 +84,15 @@ struct ToolsTab: View {
 }
 
 extension View {
-    /// The tool tabs' title area: the tab's title over the host switcher, plus the workspace switcher
-    /// when `place` is given.
+    /// The tool tabs' title: the system's own title (large, folding into the bar on scroll, as the
+    /// conversation list), "主机 · 工作区" as its subtitle, and the switchers in its title menu.
     func toolsChrome(title: String, place: WorkspacePlace?) -> some View {
         modifier(ToolsChrome(title: title, place: place))
     }
 }
 
+/// Only the host's name and a coarse connection state reach the title bar, so it changes when they
+/// do and not on every conversation update, latency probe or new error text.
 private struct ToolsChrome: ViewModifier {
     let title: String
     let place: WorkspacePlace?
@@ -90,68 +100,91 @@ private struct ToolsChrome: ViewModifier {
     @Environment(Router.self) private var router
 
     func body(content: Content) -> some View {
+        let session = toolsSession(store, router)
+        let status = HostStatus(session?.connection)
         content
             .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .principal) {
-                    VStack(spacing: 1) {
-                        Text(title).font(.headline)
-                        HostSwitcher()
-                    }
-                }
-                if let place {
-                    ToolbarItem(placement: .topBarLeading) { WorkspaceSwitcher(current: place) }
-                }
+            .navigationSubtitle(subtitle(host: session?.host.name, status: status))
+            .toolbarTitleMenu {
+                if let place { WorkspaceMenu(current: place) }
+                HostMenu(currentID: session?.id)
             }
+    }
+
+    /// The bar draws the subtitle in its own grey (a coloured dot came out grey too, reading as
+    /// "offline"), so the state is said in words, and only when the host isn't connected.
+    private func subtitle(host: String?, status: HostStatus) -> Text {
+        Text([host ?? "没有主机", status.words, place?.title].compactMap(\.self).joined(separator: " · "))
     }
 }
 
-/// "● 主机名 ⌄": the tool tabs' host. Shown with a single host too, so it's clear which Mac this is.
-struct HostSwitcher: View {
+/// A host's connection as the tool tabs show it: words in the title's subtitle, a dot's colour elsewhere.
+enum HostStatus: Equatable {
+    case connected, connecting, offline, idle
+
+    init(_ connection: AppStore.Connection?) {
+        switch connection {
+        case .connected: self = .connected
+        case .connecting: self = .connecting
+        case .disconnected: self = .offline
+        case .idle, nil: self = .idle
+        }
+    }
+
+    /// Said next to the host's name unless it's connected.
+    var words: String? {
+        switch self {
+        case .connected: nil
+        case .connecting: "连接中"
+        case .offline: "已断开"
+        case .idle: "未连接"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .connected: .green
+        case .connecting: .orange
+        case .offline: .red
+        case .idle: .gray
+        }
+    }
+}
+
+func statusColor(_ connection: AppStore.Connection?) -> Color { HostStatus(connection).color }
+
+/// The title menu's hosts: the tool tabs' host (shown with a single host too), and 管理主机….
+private struct HostMenu: View {
+    let currentID: UUID?
     @Environment(AppStore.self) private var store
     @Environment(Router.self) private var router
 
     var body: some View {
-        let current = toolsSession(store, router)
-        Menu {
+        let hosts = store.enabledSessions.map { HostChoice(id: $0.id, name: $0.host.name) }
+        Section("主机") {
             Picker("主机", selection: Binding(
-                get: { current?.id },
+                get: { currentID },
                 set: { id in
-                    guard let id, id != current?.id else { return }
+                    guard let id, id != currentID else { return }
                     router.toolsHostID = id
                     router.toolsPlace = nil
                 })) {
-                ForEach(store.enabledSessions, id: \.id) { session in
-                    Text(session.host.name).tag(Optional(session.id))
+                ForEach(hosts) { host in
+                    Text(host.name).tag(Optional(host.id))
                 }
             }
-            Divider()
+            .pickerStyle(.inline)
             Button("管理主机…", systemImage: "server.rack") { router.showsSettings = true }
-        } label: {
-            HStack(spacing: 4) {
-                Circle().fill(statusColor(current?.connection)).frame(width: 6, height: 6)
-                Text(current?.host.name ?? "主机").lineLimit(1)
-                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
         }
-        .accessibilityLabel("切换主机，当前：\(current?.host.name ?? "无")")
     }
+
+    private struct HostChoice: Identifiable { let id: UUID; let name: String }
 }
 
-func statusColor(_ connection: AppStore.Connection?) -> Color {
-    switch connection {
-    case .connected: .green
-    case .connecting: .orange
-    case .disconnected: .red
-    case .idle, nil: .gray
-    }
-}
-
-/// The workspace the files and terminal tabs work in: the host's conversations' directories, newest first.
-private struct WorkspaceSwitcher: View {
+/// The title menu's workspaces: the host's conversations' directories, newest first. The menu is
+/// built from plain choices (no activity times), so a conversation update that leaves them as they
+/// were changes nothing in the bar.
+private struct WorkspaceMenu: View {
     let current: WorkspacePlace
     @Environment(AppStore.self) private var store
     @Environment(Router.self) private var router
@@ -160,26 +193,47 @@ private struct WorkspaceSwitcher: View {
         let recent = store.sessions[current.hostID]?.recentPlaces ?? []
         // A place handed over by a conversation stays listed even when it isn't among the recent ones.
         let places = recent.contains(current) ? recent : [current] + recent
-        Menu {
-            Section("工作区") {
-                ForEach(places) { place in
-                    Button {
-                        router.toolsPlace = place
-                    } label: {
-                        Text(place.title)
-                        Text(place.branch.map { "\($0) · \(shortPath(place.cwd))" } ?? shortPath(place.cwd))
-                        if place == current { Image(systemName: "checkmark") }
-                    }
-                    .accessibilityLabel("\(place.title)，\(place.branch.map { "\($0) 分支，" } ?? "")\(shortPath(place.cwd))")
-                }
-            }
-        } label: {
-            Label(current.title, systemImage: "folder")
+        WorkspaceChoices(choices: places.map(WorkspaceMenuItem.init), currentID: current.id) { id in
+            if let place = places.first(where: { $0.id == id }) { router.toolsPlace = place }
         }
-        .accessibilityLabel("切换工作区，当前：\(current.title)")
+        .equatable()
     }
+}
 
-    private func shortPath(_ path: String) -> String { PathDisplay.abbreviated(path) }
+private struct WorkspaceMenuItem: Hashable, Identifiable {
+    let id: String
+    let title: String
+    let detail: String
+
+    init(_ place: WorkspacePlace) {
+        id = place.id
+        title = place.title
+        let path = PathDisplay.abbreviated(place.cwd)
+        detail = place.branch.map { "\($0) · \(path)" } ?? path
+    }
+}
+
+private struct WorkspaceChoices: View, @MainActor Equatable {
+    let choices: [WorkspaceMenuItem]
+    let currentID: String
+    let pick: (String) -> Void
+
+    static func == (a: Self, b: Self) -> Bool { a.choices == b.choices && a.currentID == b.currentID }
+
+    var body: some View {
+        Section("工作区") {
+            ForEach(choices) { choice in
+                Button {
+                    pick(choice.id)
+                } label: {
+                    Text(choice.title)
+                    Text(choice.detail)
+                    if choice.id == currentID { Image(systemName: "checkmark") }
+                }
+                .accessibilityLabel("\(choice.title)，\(choice.detail)")
+            }
+        }
+    }
 }
 
 // MARK: - 更多
@@ -200,8 +254,10 @@ struct MoreTab: View {
                     NavigationLink { SettingsView(showsDone: false) } label: {
                         Label("设置", systemImage: "gearshape")
                     }
+                    .id("settings")
                 }
             }
+            .debugAutoScroll(top: "connection", bottom: "settings")
             .toolsChrome(title: "概况", place: nil)
         }
     }
@@ -222,6 +278,7 @@ private struct HostOverviewSections: View {
                     Text(connectionText)
                 }
             }
+            .id("connection")
             if let version = session.server?.version { LabeledContent("守护进程", value: version) }
             if let latency = session.latencyMs { LabeledContent("延迟", value: "\(latency) ms") }
         }

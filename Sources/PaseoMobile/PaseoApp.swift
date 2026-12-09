@@ -78,7 +78,7 @@ struct PaseoApp: App {
     }
 
     /// DEBUG-only screen shortcuts for automated screenshots:
-    /// `-PaseoOpen list|settings|new|agent:<id>`. Any of them makes the session read-only,
+    /// `-PaseoOpen list|settings|new|files|terminal|more|agent:<id>`. Any of them makes the session read-only,
     /// so automation can never change real agents (not even by marking one read).
     private func applyLaunchArguments() {
         #if DEBUG
@@ -92,6 +92,9 @@ struct PaseoApp: App {
         switch target {
         case "settings": router.showsSettings = true
         case "new": router.newConversation = .init()
+        case "files": router.tab = .files
+        case "terminal": router.tab = .terminal
+        case "more": router.tab = .more
         case let agent where agent.hasPrefix("agent:"):
             openFromLaunchArgument(String(agent.dropFirst(6)))
         default: break

@@ -53,12 +53,21 @@ final class PushCenter: NSObject {
         Task {
             await refreshAuthorization()
             // Asked once, when there is a host to hear from.
-            if authorization == .notDetermined, !store.hosts.isEmpty { await requestAuthorization() }
+            if authorization == .notDetermined, !store.hosts.isEmpty, !Self.isAutomated { await requestAuthorization() }
             if authorization == .authorized || authorization == .provisional || authorization == .ephemeral {
                 UIApplication.shared.registerForRemoteNotifications()
             }
             if let pending { open(pending) }
         }
+    }
+
+    /// DEBUG screenshot runs (`-PaseoOpen …`) don't ask: the system alert would cover the screen.
+    private static var isAutomated: Bool {
+        #if DEBUG
+        UserDefaults.standard.string(forKey: "PaseoOpen") != nil
+        #else
+        false
+        #endif
     }
 
     func refreshAuthorization() async {

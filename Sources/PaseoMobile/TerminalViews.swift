@@ -22,8 +22,6 @@ struct TerminalListView: View {
     var body: some View {
         NavigationStack(path: $path) {
             content
-                .navigationTitle("终端")
-                .navigationBarTitleDisplayMode(.inline)
                 .toolsChrome(title: "终端", place: place)
                 .toolbar {
                     // An empty list has its own 新建终端 button in the middle; + only joins it once there's a list.
