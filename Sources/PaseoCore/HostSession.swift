@@ -1020,6 +1020,11 @@ public final class HostSession {
         try await connectedBridge().hostOverview()
     }
 
+    /// Provider quota usage (the 用量 page and the widget). `force` asks the daemon to re-read now.
+    public func usageReports(force: Bool = false) async throws -> HostUsage {
+        try await connectedBridge().usageReports(forceRefresh: force)
+    }
+
     /// Where the file and terminal tabs can work on this host: its conversations' workspaces, newest first.
     public var recentPlaces: [WorkspacePlace] { WorkspacePlace.recent(agents.values, hostID: host.id) }
 

@@ -6,4 +6,5 @@ extensions:
   # Live Activities (lock screen and Dynamic Island). Bundle id page.juns.paseo.PaseoWidgets.
   - product: PaseoWidgets
     infoPath: Extensions/PaseoWidgets-Info.plist
+    entitlementsPath: Entitlements/PaseoWidgets.entitlements
 entitlementsPath: Entitlements/PaseoMobile-Push.entitlements

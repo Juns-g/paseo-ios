@@ -35,6 +35,7 @@ struct PaseoApp: App {
                     restoreLastPlace()
                     PushCenter.shared.start(store: store, router: router)
                     LiveActivityCenter.shared.start(store: store)
+                    UsageCenter.shared.start(store: store)
                 }
                 // A Live Activity's tap: `paseo://agent/<hostID>/<agentId>`.
                 .onOpenURL { url in

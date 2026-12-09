@@ -2,7 +2,7 @@
 // a JSON reply via `__native.reply`; already-shaped, coalesced events arrive via `__native.post`.
 // Swift never sees raw protocol frames.
 import { native } from "./polyfills";
-import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { DaemonClient, supportsUsageReports } from "@getpaseo/client/internal/daemon-client";
 import { parseHostTarget } from "@getpaseo/protocol/host-target";
 import { deriveAgentStateBucket } from "@getpaseo/protocol/agent-state-bucket";
 import { getParentAddressFromLabels, PARENT_SERVER_ID_LABEL } from "@getpaseo/protocol/agent-labels";
@@ -1511,6 +1511,19 @@ async function hostOverview() {
   return { overview: output };
 }
 
+// ---------------------------------------------------------------- usage (read only)
+
+/**
+ * Each provider's quota windows, as the daemon reports them (the SDK falls back to the older
+ * `provider.usage.list` on daemons without `usageSources`). `supported: false` on daemons with neither.
+ */
+async function usageReports({ forceRefresh }: { forceRefresh?: boolean }) {
+  const c = requireClient();
+  if (!supportsUsageReports((c.getLastServerInfoMessage() as any)?.features)) return { supported: false, reports: [] };
+  const payload = await c.listUsageReports(forceRefresh ? { forceRefresh: true } : {});
+  return { supported: true, reports: payload.reports };
+}
+
 // ---------------------------------------------------------------- push tokens
 
 /**
@@ -1565,6 +1578,7 @@ const methods: Record<string, (args: any) => Promise<unknown>> = {
   readFile,
   downloadToken,
   hostOverview,
+  usageReports,
   registerPushToken,
   unregisterPushToken,
   ...agentActions,

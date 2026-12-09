@@ -7,5 +7,11 @@
 	     archive / export sets the value to "production" for TestFlight and App Store builds. -->
 	<key>aps-environment</key>
 	<string>development</string>
+	<!-- Shared with the widget extension (its home-screen snapshot); register the group in the portal
+	     and enable App Groups on page.juns.paseo and page.juns.paseo.PaseoWidgets. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.page.juns.paseo</string>
+	</array>
 </dict>
 </plist>

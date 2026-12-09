@@ -230,6 +230,7 @@ struct MoreTab: View {
         NavigationStack {
             List {
                 if let session = toolsSession(store, router) {
+                    UsageEntrySection(session: session).id("usage-\(session.id)")
                     HostOverviewSections(session: session).id(session.id)
                 } else {
                     Text("没有启用的主机").foregroundStyle(.secondary)
