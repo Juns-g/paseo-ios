@@ -2,16 +2,22 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Push notifications (device and Live Activity tokens). Not wired into the build by default:
-	     the App ID page.juns.paseo has no Push capability yet. To enable, see README "Push". Xcode's
-	     archive / export sets the value to "production" for TestFlight and App Store builds. -->
+	<!-- Push notifications (device and Live Activity tokens). Xcode's archive / export sets the value to
+	     "production" for TestFlight and App Store builds. -->
 	<key>aps-environment</key>
 	<string>development</string>
-	<!-- Shared with the widget extension (its home-screen snapshot); register the group in the portal
-	     and enable App Groups on page.juns.paseo and page.juns.paseo.PaseoWidgets. -->
+	<!-- Shared with the widget extension (its home-screen snapshot). -->
 	<key>com.apple.security.application-groups</key>
 	<array>
 		<string>group.page.juns.paseo</string>
+	</array>
+	<!-- iCloud sync (CloudSync): host list and settings in iCloud key-value storage; host targets as
+	     synchronizable Keychain items. -->
+	<key>com.apple.developer.ubiquity-kvstore-identifier</key>
+	<string>$(TeamIdentifierPrefix)page.juns.paseo</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)page.juns.paseo</string>
 	</array>
 </dict>
 </plist>

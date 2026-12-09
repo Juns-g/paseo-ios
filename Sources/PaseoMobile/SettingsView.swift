@@ -26,6 +26,7 @@ struct SettingsView: View {
     var body: some View {
         Form {
             hostsSection
+            CloudSyncSection()
             if store.activeHost != nil { connectionSection }
             appearanceSection
             listSection

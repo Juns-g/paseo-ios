@@ -83,7 +83,12 @@ public struct HostConfig: Codable, Hashable, Sendable, Identifiable {
 
 /// Host metadata lives in UserDefaults; each route's connection target (which may be a
 /// pairing secret or carry a password) lives only in the Keychain, keyed by the route's id.
+/// With iCloud sync on (`CloudSync`), targets are synchronizable items, so the user's other devices get them.
 public struct HostStore: @unchecked Sendable {
+    /// iCloud sync on or off (default on); never synced itself.
+    public static let cloudSyncKey = "paseo.cloudSync"
+    /// Posted (object: the defaults) whenever the host list is saved.
+    public static let didChangeHosts = Notification.Name("PaseoHostStoreDidChangeHosts")
     private static let hostsKey = "paseo.hosts"
     private static let activeKey = "paseo.activeHost"
     private static let clientIdKey = "paseo.clientId"
@@ -104,6 +109,7 @@ public struct HostStore: @unchecked Sendable {
         }
         nonmutating set {
             defaults.set(try? JSONEncoder().encode(newValue), forKey: Self.hostsKey)
+            NotificationCenter.default.post(name: Self.didChangeHosts, object: defaults)
         }
     }
 
@@ -126,7 +132,42 @@ public struct HostStore: @unchecked Sendable {
     }
 
     public func target(for id: UUID) -> String? {
-        var query = baseQuery(id)
+        read(id, synchronizable: kSecAttrSynchronizableAny)
+    }
+
+    /// Whether new targets go to iCloud Keychain.
+    var synchronizes: Bool { defaults.object(forKey: Self.cloudSyncKey) as? Bool ?? true }
+
+    public func setTarget(_ target: String, for id: UUID) throws {
+        removeTarget(for: id)
+        var status = add(target, for: id, synchronizable: synchronizes)
+        // A build without the keychain entitlement: keep the target on this device.
+        if status == errSecMissingEntitlement { status = add(target, for: id, synchronizable: false) }
+        guard status == errSecSuccess else { throw BridgeError.runtime("无法保存到钥匙串（\(status)）") }
+    }
+
+    /// Sync on: removes the target everywhere (the host is gone on every device). Off: only this device's copy.
+    public func removeTarget(for id: UUID) {
+        SecItemDelete(baseQuery(id, synchronizable: synchronizes ? kSecAttrSynchronizableAny : kCFBooleanFalse!) as CFDictionary)
+    }
+
+    /// Turning sync on moves this device's targets into iCloud Keychain; turning it off keeps a
+    /// device-only copy of each (the iCloud one stays, the other devices still use it).
+    public func migrateTargets(synchronizable: Bool, routeIDs: [UUID]) {
+        for id in routeIDs {
+            let local = read(id, synchronizable: kCFBooleanFalse!), synced = read(id, synchronizable: kCFBooleanTrue!)
+            if synchronizable, let local {
+                if synced != nil || add(local, for: id, synchronizable: true) == errSecSuccess {
+                    SecItemDelete(baseQuery(id, synchronizable: kCFBooleanFalse!) as CFDictionary)
+                }
+            } else if !synchronizable, local == nil, let synced {
+                add(synced, for: id, synchronizable: false)
+            }
+        }
+    }
+
+    private func read(_ id: UUID, synchronizable: Any) -> String? {
+        var query = baseQuery(id, synchronizable: synchronizable)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
@@ -134,24 +175,21 @@ public struct HostStore: @unchecked Sendable {
         return String(data: data, encoding: .utf8)
     }
 
-    public func setTarget(_ target: String, for id: UUID) throws {
-        SecItemDelete(baseQuery(id) as CFDictionary)
-        var item = baseQuery(id)
+    @discardableResult
+    private func add(_ target: String, for id: UUID, synchronizable: Bool) -> OSStatus {
+        var item = baseQuery(id, synchronizable: synchronizable ? kCFBooleanTrue! : kCFBooleanFalse!)
         item[kSecValueData as String] = Data(target.utf8)
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(item as CFDictionary, nil)
-        guard status == errSecSuccess else { throw BridgeError.runtime("无法保存到钥匙串（\(status)）") }
+        // Synchronizable items can't be ThisDeviceOnly.
+        item[kSecAttrAccessible as String] = synchronizable ? kSecAttrAccessibleAfterFirstUnlock : kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(item as CFDictionary, nil)
     }
 
-    public func removeTarget(for id: UUID) {
-        SecItemDelete(baseQuery(id) as CFDictionary)
-    }
-
-    private func baseQuery(_ id: UUID) -> [String: Any] {
+    private func baseQuery(_ id: UUID, synchronizable: Any) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
             kSecAttrAccount as String: id.uuidString,
+            kSecAttrSynchronizable as String: synchronizable,
         ]
     }
 }

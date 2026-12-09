@@ -390,6 +390,33 @@ public final class AppStore {
         for host in hosts where !host.isEnabled { setEnabled(true, for: host.id) }
     }
 
+    /// Hosts merged from iCloud (`CloudSync`): added ones connect if enabled, changed ones update their
+    /// session, removed ones disconnect and drop this device's cache. Their Keychain targets arrive (or
+    /// were removed) through iCloud Keychain, so none are touched here.
+    public func adoptSyncedHosts(_ incoming: [HostConfig]) {
+        let kept = Set(incoming.map(\.id))
+        for host in hosts where !kept.contains(host.id) {
+            sessions.removeValue(forKey: host.id)?.stop(persisting: false)
+            DiskCache(hostID: host.id).removeAll()
+            LocalLists.remove(for: host.id)
+            SeenAttention.remove(for: host.id)
+            queues = queues.filter { $0.key.hostID != host.id }
+        }
+        hosts = incoming
+        hostStore.hosts = hosts
+        for host in hosts {
+            if !host.isEnabled {
+                stopSession(host.id)
+            } else if let session = sessions[host.id] {
+                session.update(host)
+            } else {
+                startSession(for: host)
+            }
+        }
+        record("info", "已从 iCloud 同步主机")
+        settleDefault()
+    }
+
     private func setDefault(_ id: UUID?) {
         activeHostID = id
         hostStore.activeHostID = id
