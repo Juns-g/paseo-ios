@@ -55,54 +55,104 @@ enum NotificationResponder {
                      notificationID: response.notification.request.identifier)
     }
 
-    /// Connects (if needed) and answers, inside a background task: iOS gives about 30 s. Connecting is
-    /// capped at 12 s and the daemon's confirmation at 15 s (`respondToPermissionAndWait`); if time runs
-    /// out anyway, the expiration handler gives up. Any failure leaves a local notification that opens the
-    /// conversation.
+    /// Connects (if needed) and answers, inside a background task (iOS gives about 30 s): connecting
+    /// gets at most 20 s and everything 26 s; the daemon's confirmation gets what is left.
+    ///
+    /// A 正在提交… notification goes up first and is replaced by the outcome under the same id, so even
+    /// if iOS suspends the app before a failure notice can be posted, the user is left with something
+    /// that says to open the app, never with silence.
     static func handle(_ press: Press) async {
         let store = AppStore.app
-        var reported = false
-        func fail(_ message: String) {
-            guard !reported else { return }
-            reported = true
-            postFailure(message, press: press)
-        }
-
-        let work = Task { @MainActor in
-            try await store.answer(press.answer, to: press.push, of: press.target, within: .seconds(12))
-        }
-        let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "paseo.answer") {
-            MainActor.assumeIsolated {
-                work.cancel()
-                fail("时间不够，没能提交")
+        let pressedAt = ContinuousClock.now
+        let state = UIApplication.shared.applicationState
+        AnswerLog.record("按下", "\(press.answer.logName) · \(press.push.requestId.prefix(8)) · \(state == .active ? "前台" : "后台")")
+        var finished = false
+        func finish(_ failure: String?) {
+            guard !finished else { return }
+            finished = true
+            if let failure {
+                AnswerLog.record("结果", "未能提交：\(failure)")
+                post(title: "未能提交", body: failureBody(failure, press: press), press: press, sound: true)
+            } else {
+                AnswerLog.record("结果", "已提交（\(pressedAt.elapsedMilliseconds) ms）")
+                let center = UNUserNotificationCenter.current()
+                center.removeDeliveredNotifications(withIdentifiers: [press.notificationID, progressID(press)])
             }
         }
+
+        let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "paseo.answer") {
+            MainActor.assumeIsolated {
+                AnswerLog.record("后台", "系统收回后台时间（\(pressedAt.elapsedMilliseconds) ms）")
+                finish("后台时间用完")
+            }
+        }
+        await postAndWait(title: "正在提交：\(press.answer.logName)", body: progressBody(press), press: press)
         do {
-            try await work.value
-            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [press.notificationID])
+            try await store.answer(press.answer, to: press.push, of: press.target,
+                                   connectWithin: .seconds(20), deadline: pressedAt + .seconds(26)) { stage, result in
+                AnswerLog.record(stage, result)
+            }
+            finish(nil)
         } catch let failure as NotificationAnswer.Failure {
-            fail(failure.message)
+            finish(failure.message)
         } catch {
-            fail(error.localizedDescription)
+            finish(error.localizedDescription)
         }
         // Launched in the background just for this: don't leave route attempts behind (see I5).
         if UIApplication.shared.applicationState != .active { store.persist() }
         UIApplication.shared.endBackgroundTask(backgroundTask)
     }
 
-    /// "未能提交" with the reason; tapping it opens the conversation (same `serverId` / `agentId`).
-    private static func postFailure(_ message: String, press: Press) {
+    private static func progressID(_ press: Press) -> String { "paseo.answer.\(press.push.requestId)" }
+
+    private static func progressBody(_ press: Press) -> String {
+        let title = press.push.title.isEmpty ? "" : "\(press.push.title)\n"
+        return "\(title)如果一直停在这里，点开处理。"
+    }
+
+    private static func failureBody(_ message: String, press: Press) -> String {
+        press.push.title.isEmpty ? "\(message)。点开处理。" : "\(message)。点开处理：\(press.push.title)"
+    }
+
+    private static func content(title: String, body: String, press: Press, sound: Bool) -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
-        content.title = "未能提交"
-        content.body = press.push.title.isEmpty ? "\(message)。点开处理。" : "\(message)。点开处理：\(press.push.title)"
-        content.sound = .default
+        content.title = title
+        content.body = body
+        if sound { content.sound = .default } else { content.interruptionLevel = .passive }
+        // Tapping opens the conversation (same `serverId` / `agentId`), through `PushCenter.open`.
         var userInfo: [String: String] = [:]
         userInfo["serverId"] = press.target.serverId
         userInfo["agentId"] = press.target.agentId
         userInfo["cwd"] = press.target.cwd
         userInfo["workspaceId"] = press.target.workspaceId
         content.userInfo = userInfo
-        let request = UNNotificationRequest(identifier: "paseo.answer-failed.\(press.push.requestId)", content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request)
+        return content
+    }
+
+    /// Waits until the notification center has it: the app may be suspended right after.
+    private static func postAndWait(title: String, body: String, press: Press) async {
+        let request = UNNotificationRequest(identifier: progressID(press),
+                                            content: content(title: title, body: body, press: press, sound: false), trigger: nil)
+        do {
+            try await UNUserNotificationCenter.current().add(request)
+        } catch {
+            AnswerLog.record("通知", "“正在提交”没有发出：\(error.localizedDescription)")
+        }
+    }
+
+    /// Replaces 正在提交… (same id). Fire and forget: called from the expiration handler too.
+    private static func post(title: String, body: String, press: Press, sound: Bool) {
+        let request = UNNotificationRequest(identifier: progressID(press),
+                                            content: content(title: title, body: body, press: press, sound: sound), trigger: nil)
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error { AnswerLog.record("通知", "“未能提交”没有发出：\(error.localizedDescription)") }
+        }
+    }
+}
+
+private extension ContinuousClock.Instant {
+    var elapsedMilliseconds: Int {
+        let elapsed = ContinuousClock.now - self
+        return Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
     }
 }

@@ -27,6 +27,7 @@ struct NotificationSection: View {
                     Text(statusText(session.pushStatus)).multilineTextAlignment(.trailing)
                 }
             }
+            NavigationLink("通知按钮记录") { AnswerLogView() }
         } header: {
             Text("通知")
         } footer: {

@@ -1316,7 +1316,9 @@ async function respondToPermission(args: {
   message?: string;
   answers?: Record<string, string>;
   forSession?: boolean;
+  timeoutMs?: number;
 }) {
+  // Not listed yet (a notification answered right after connecting): `updatedInput` is just the answers.
   const request = pendingRequests.get(args.agentId)?.get(args.requestId);
   let response: Record<string, unknown>;
   if (args.behavior === "deny") {
@@ -1336,7 +1338,7 @@ async function respondToPermission(args: {
     }
   }
   // As the official app: wait for the daemon to resolve it, so a dropped send or a rejection surfaces.
-  await requireClient().respondToPermissionAndWait(args.agentId, args.requestId, response as any, 15000);
+  await requireClient().respondToPermissionAndWait(args.agentId, args.requestId, response as any, args.timeoutMs ?? 15000);
   pendingRequests.get(args.agentId)?.delete(args.requestId);
   return {};
 }

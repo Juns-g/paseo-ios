@@ -57,6 +57,14 @@ public final class HostSession {
     /// Live Activity tokens of this host's conversations, re-registered on every connect.
     @ObservationIgnored private var activityPushTokens: Set<String> = []
     @ObservationIgnored private var connectTask: Task<Void, Never>?
+    /// A connect (race, adopt, attach) is under way. Only one runs per host at a time: another request
+    /// joins it instead of starting a second set of sockets with the same client id.
+    @ObservationIgnored private(set) var connectInFlight = false
+    /// Until the new route is adopted, status events still come from the client being replaced (its SDK
+    /// may be reconnecting on its own); they must not flip `connection` and trigger yet another connect.
+    @ObservationIgnored private var replacingClient = false
+    /// Connects started on this session (tests, and the notification-answer log).
+    @ObservationIgnored public private(set) var connectStarts = 0
     /// Set by `stop()`; a stopped session never connects again (a new one replaces it).
     @ObservationIgnored private var stopped = false
     @ObservationIgnored private var saveTask: Task<Void, Never>?
@@ -108,9 +116,9 @@ public final class HostSession {
         self.host = host
         routeStatus = routeStatus.filter { id, _ in host.routes.contains { $0.id == id } }
         if removedActive {
-            connect()
+            connect(restart: true)
         } else if pinChanged, let pinned = host.pinnedRouteID {
-            if pinned != activeRouteID || connection != .connected { connect() }
+            if pinned != activeRouteID || connection != .connected { connect(restart: true) }
         } else if pinChanged || added {
             upgradeRoute()
         }
@@ -159,6 +167,8 @@ public final class HostSession {
         upgradeTask = nil
         failoverTask?.cancel()
         routeGeneration += 1
+        connectInFlight = false
+        replacingClient = false
         if connecting { connection = .disconnected(nil) }
         Task { try? await bridgeReady?.value.dropAttempts() }
     }
@@ -197,25 +207,41 @@ public final class HostSession {
         latencyMs = try? await bridge.ping()
     }
 
-    private func connect() {
+    /// Connects unless a connect is already under way. Only route changes (`restart`) replace one that is
+    /// in flight, and then its attempts are dropped before the new ones open.
+    private func connect(restart: Bool = false) {
         guard !stopped else { return }
+        if connectInFlight && !restart { return }
         // A pinned route is the only one tried (设置 › 主机 › 线路); 自动 races them all.
         let routes = RoutePlan.candidates(context.routes(), pinned: host.pinnedRouteID)
         guard !routes.isEmpty else {
             connection = .disconnected("找不到该主机的连接凭据，请重新添加")
             return
         }
+        // Sockets of a replaced connect or of a route upgrade still racing.
+        let dropping = connectInFlight || upgradeTask != nil
         connectTask?.cancel()
         upgradeTask?.cancel()
         failoverTask?.cancel()
         routeGeneration += 1
         let generation = routeGeneration
+        connectInFlight = true
+        replacingClient = true
+        connectStarts += 1
         connection = .connecting
         record("info", routes.count > 1 ? "连接（\(routes.map(\.route.title).joined(separator: " / "))）" : "连接")
         let replacing = activeRouteID != nil
         connectTask = Task {
+            defer {
+                if generation == routeGeneration {
+                    connectInFlight = false
+                    replacingClient = false
+                }
+            }
             do {
                 let bridge = try await ensureBridge()
+                // A replaced connect's sockets close before this one's open.
+                if dropping { await bridge.dropAttempts() }
                 // One connection per host: the client being replaced (a dead route, a route given up on)
                 // would otherwise keep reconnecting with this app's client id while the new routes race.
                 if replacing { try? await bridge.disconnect() }
@@ -250,7 +276,8 @@ public final class HostSession {
         let reconnect = context.autoReconnect()
         let clientId = context.clientId
         let appVersion = context.appVersion
-        let slots = routes.map { "\(purpose):\($0.route.id.uuidString)" }
+        // Per generation: a replaced race dropping its own slots must not hit the new race's sockets.
+        let slots = routes.map { "\(purpose):\(generation):\($0.route.id.uuidString)" }
         var race = RouteRace(count: routes.count)
         var infos: [Int: ServerInfo] = [:]
         var failures: [String] = []
@@ -312,6 +339,8 @@ public final class HostSession {
                     // Adopting drops the other attempts, so the group's remaining tasks end promptly.
                     do {
                         _ = try await bridge.adopt(slot: slots[index])
+                        // From here on, events come from the adopted client.
+                        if purpose == "connect" { replacingClient = false }
                         return .success((routes[index].route, infos[index]!))
                     } catch {
                         return .failure(error)
@@ -396,7 +425,7 @@ public final class HostSession {
         case .upgrade: upgradeRoute()
         case .failover:
             record("info", "已离开局域网，改用其他线路")
-            connect()
+            connect(restart: true)
         }
     }
 
@@ -429,6 +458,8 @@ public final class HostSession {
     /// Disconnects and releases the JavaScript runtime (the host was disabled or removed).
     func stop(persisting: Bool = true) {
         stopped = true
+        connectInFlight = false
+        replacingClient = false
         connectTask?.cancel()
         upgradeTask?.cancel()
         failoverTask?.cancel()
@@ -486,6 +517,7 @@ public final class HostSession {
     func handle(_ event: BridgeEvent) {
         switch event {
         case .connection(let status, let error):
+            if replacingClient { return }
             switch status {
             case "connecting" where connection != .connected: connection = .connecting
             case "connected":
@@ -765,6 +797,34 @@ public final class HostSession {
 
     func respond(to request: PermissionRequest, of agentId: String, _ response: PermissionResponse) async throws {
         try await mutatingBridge().respondToPermission(agentId: agentId, requestId: request.id, response: response)
+    }
+
+    /// A notification's answer: by id, whether or not the request has been listed on this connection yet.
+    func respond(requestId: String, of agentId: String, _ response: PermissionResponse, timeoutMs: Int) async throws {
+        try await mutatingBridge().respondToPermission(agentId: agentId, requestId: requestId, response: response, timeoutMs: timeoutMs)
+    }
+
+    /// Connected, and the socket answers a ping within `timeout` (after a suspension `connection` may
+    /// still say connected while the socket is long dead).
+    func isResponsive(within timeout: Duration) async -> Bool {
+        guard let bridge = try? await connectedBridge() else { return false }
+        // Not a task group: it would wait for a ping that a dead socket never answers.
+        let once = Once()
+        return await withCheckedContinuation { (result: CheckedContinuation<Bool, Never>) in
+            Task { @MainActor in
+                let answered = (try? await bridge.ping()) != nil
+                if once.claim() { result.resume(returning: answered) }
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: timeout)
+                if once.claim() { result.resume(returning: false) }
+            }
+        }
+    }
+
+    /// Drops whatever this session holds (a dead socket, a stuck attempt) and connects afresh.
+    public func reconnectNow() {
+        connect(restart: true)
     }
 
     /// Leaves the list right away. On failure the row comes back (unless something newer
@@ -1066,5 +1126,14 @@ extension ContinuousClock.Instant {
     var elapsedMs: Int {
         let elapsed = ContinuousClock.now - self
         return Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+    }
+}
+
+/// The first of several racing completions wins.
+@MainActor private final class Once {
+    private var done = false
+    func claim() -> Bool {
+        defer { done = true }
+        return !done
     }
 }

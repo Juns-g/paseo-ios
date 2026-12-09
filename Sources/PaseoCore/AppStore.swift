@@ -439,9 +439,13 @@ public final class AppStore {
     public func persist() {
         for session in sessions.values {
             session.persist()
-            session.suspendAttempts()
+            // A notification answer keeps its connect: it holds a background task for it.
+            if answersInFlight == 0 { session.suspendAttempts() }
         }
     }
+
+    /// Notification answers under way (`answer(_:to:of:…)`).
+    @ObservationIgnored var answersInFlight = 0
 
     /// Pull to refresh: every host at once; a slow one doesn't hold up the others.
     public func refresh() async {
@@ -790,6 +794,13 @@ public final class AppStore {
         let token = prompts.token(for: request.id, of: ref)
         try await route(ref).respond(to: request, of: ref.agentId, response)
         if let token { prompts.markAnswered(request.id, of: ref, token: token) }
+    }
+
+    /// A notification's answer: by id (listed on this connection or not), with a bounded wait for the daemon.
+    func respond(requestId: String, of ref: AgentRef, _ response: PermissionResponse, timeoutMs: Int) async throws {
+        let token = prompts.token(for: requestId, of: ref)
+        try await route(ref).respond(requestId: requestId, of: ref.agentId, response, timeoutMs: timeoutMs)
+        if let token { prompts.markAnswered(requestId, of: ref, token: token) }
     }
 
     /// The pending requests still to answer here, and each card's identity (a reused id gets a fresh card).

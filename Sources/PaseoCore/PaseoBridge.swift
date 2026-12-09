@@ -259,10 +259,11 @@ public final class PaseoBridge: @unchecked Sendable {
     }
 
     /// Answers a pending permission; the JS side shapes the daemon's `AgentPermissionResponse`.
-    public func respondToPermission(agentId: String, requestId: String, response: PermissionResponse) async throws {
+    /// `timeoutMs` caps the wait for the daemon's confirmation (default 15 s).
+    public func respondToPermission(agentId: String, requestId: String, response: PermissionResponse, timeoutMs: Int? = nil) async throws {
         try await perform("respondToPermission", RespondArgs(
             agentId: agentId, requestId: requestId, behavior: response.behavior.rawValue, actionId: response.actionId,
-            message: response.message, answers: response.answers, forSession: response.forSession ? true : nil))
+            message: response.message, answers: response.answers, forSession: response.forSession ? true : nil, timeoutMs: timeoutMs))
     }
 
     // MARK: - Terminals
@@ -369,6 +370,7 @@ public final class PaseoBridge: @unchecked Sendable {
         var message: String?
         var answers: [String: String]?
         var forSession: Bool?
+        var timeoutMs: Int?
     }
     private struct LabelArgs: Encodable { var agentId: String; var labels: [String: String] }
     private struct PinArgs: Encodable { var workspaceId: String; var pinned: Bool }

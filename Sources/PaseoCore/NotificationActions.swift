@@ -120,11 +120,14 @@ public enum NotificationAnswer: Equatable, Sendable {
         case needsApp(String)
         /// The host isn't here, or didn't connect in time.
         case unreachable(String)
+        /// The daemon didn't take the answer: usually answered elsewhere already.
+        case rejected(String)
 
         public var message: String {
             switch self {
             case .notPending: "这个请求已经不在等待中"
             case .unreachable(let reason): reason
+            case .rejected(let reason): "提交没有成功（可能已在别处处理）：\(reason)"
             case .needsApp(let reason): reason
             }
         }
@@ -180,34 +183,146 @@ public enum NotificationAnswer: Equatable, Sendable {
     }
 }
 
+extension NotificationAnswer {
+    /// The response built from the push alone, for a request not listed on this connection yet (the list
+    /// over a relay takes seconds). As agreed with the daemon side (F3): approve `{allow}`, deny
+    /// `{deny, message}`, option i `answers[answerKey] = options[i].id` (the full text), reply
+    /// `answers[answerKey] = text`. The bridge sends answers as `updatedInput.answers`.
+    public func response(push: PermissionPush) -> Result<PermissionResponse, Failure> {
+        switch (self, push.kind) {
+        case (.approve, .approval):
+            return .success(PermissionResponse(behavior: .allow))
+        case (.deny, .approval):
+            return .success(PermissionResponse(behavior: .deny, message: "Denied from notification"))
+        case (.option(let index), .question):
+            guard let key = push.answerKey else { return .failure(.needsApp("无法读取这个问题")) }
+            guard push.options.indices.contains(index) else { return .failure(.needsApp("没有这个选项")) }
+            return .success(PermissionResponse(behavior: .allow, answers: [key: push.options[index].id]))
+        case (.text(let text), .question):
+            guard let key = push.answerKey else { return .failure(.needsApp("无法读取这个问题")) }
+            return .success(PermissionResponse(behavior: .allow, answers: [key: text]))
+        case (.approve, .question), (.deny, .question):
+            return .failure(.needsApp("这个提问需要选择答案"))
+        case (.option, .approval), (.text, .approval):
+            return .failure(.needsApp("这个请求需要批准或拒绝"))
+        }
+    }
+
+    /// A short name for the log.
+    public var logName: String {
+        switch self {
+        case .approve: "批准"
+        case .deny: "拒绝"
+        case .option(let index): "选项 \(index + 1)"
+        case .text: "回复"
+        }
+    }
+}
+
+/// The last notification answers, stage by stage (设置 › 通知), to tell on a device where one stopped.
+/// Never holds conversation content: stages, timings, hosts and short reasons only.
+public struct AnswerLog: Codable, Equatable, Sendable {
+    public struct Entry: Codable, Equatable, Sendable, Identifiable {
+        public var id = UUID()
+        public var date: Date
+        public var stage: String
+        public var result: String
+    }
+
+    public static let limit = 20
+    public private(set) var entries: [Entry] = []
+
+    public init(entries: [Entry] = []) {
+        self.entries = Array(entries.suffix(Self.limit))
+    }
+
+    public mutating func append(_ stage: String, _ result: String, at date: Date = .now) {
+        entries.append(Entry(date: date, stage: stage, result: result))
+        if entries.count > Self.limit { entries.removeFirst(entries.count - Self.limit) }
+    }
+
+    static let key = "paseo.answerLog"
+
+    public static func load(_ defaults: UserDefaults = .standard) -> AnswerLog {
+        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(AnswerLog.self, from: $0) } ?? AnswerLog()
+    }
+
+    /// Appends one line and saves at once: the app may be suspended right after.
+    public static func record(_ stage: String, _ result: String, _ defaults: UserDefaults = .standard) {
+        var log = load(defaults)
+        log.append(stage, result)
+        if let data = try? JSONEncoder().encode(log) { defaults.set(data, forKey: key) }
+    }
+}
+
 extension AppStore {
-    /// Answers a pending request from its notification, possibly with the app launched in the background:
-    /// starts the hosts' sessions if the scene hasn't yet (each host keeps its one connection), waits until
-    /// the target host is connected and lists the request, then responds as the in-app card does.
-    public func answer(_ answer: NotificationAnswer, to push: PermissionPush, of target: PushTarget, within timeout: Duration) async throws {
+    /// Answers a pending request from its notification, possibly with the app launched in the background.
+    ///
+    /// - Starts the hosts' sessions if no scene has yet; the host keeps its one connection (a connect
+    ///   already under way is joined, never restarted).
+    /// - A connection that says connected but doesn't answer a ping (left over from before a suspension)
+    ///   is replaced once.
+    /// - Once connected it answers at once: with the listed request when the list has it (the in-app
+    ///   card's response), else from the push alone.
+    /// - `deadline` bounds everything; the daemon's confirmation gets what's left (at most 15 s).
+    public func answer(_ answer: NotificationAnswer, to push: PermissionPush, of target: PushTarget,
+                       connectWithin: Duration, deadline: ContinuousClock.Instant,
+                       log: (_ stage: String, _ result: String) -> Void) async throws {
+        answersInFlight += 1
+        defer { answersInFlight -= 1 }
+        let hadSessions = !sessions.isEmpty
         start()
         guard let serverId = target.serverId, let agentId = target.agentId,
               let hostID = hostID(forServerId: serverId), let session = sessions[hostID] else {
             throw NotificationAnswer.Failure.unreachable("找不到这台主机，或主机已停用")
         }
-        // After a suspension the list (and even the socket) may be stale and miss a request that came in
-        // meanwhile: keep reconnecting and looking until it shows up or time runs out.
-        let deadline = ContinuousClock.now + timeout
-        let request: PermissionRequest
-        while true {
-            session.reconnectIfNeeded()
-            let live = session.connection == .connected && session.agentsAreLive
-            if live, let pending = session.agents[agentId]?.pendingPermissions.first(where: { $0.id == push.requestId }) {
-                request = pending
-                break
-            }
-            guard ContinuousClock.now < deadline, !Task.isCancelled else {
-                throw live ? NotificationAnswer.Failure.notPending
-                    : NotificationAnswer.Failure.unreachable("没能连上“\(session.host.name)”")
-            }
-            try? await Task.sleep(for: .milliseconds(250))
+        let name = session.host.name
+        let started = ContinuousClock.now
+        log("连接", "\(name)：\(hadSessions ? "已在运行" : "刚启动")，\(session.connection.logName)，已发起 \(session.connectStarts) 次")
+
+        if session.connection == .connected, !(await session.isResponsive(within: .seconds(3))) {
+            log("连接", "\(name)：旧连接无响应，重连")
+            session.reconnectNow()
         }
-        let response = try answer.response(for: request, push: push).get()
-        try await respond(to: request, of: AgentRef(hostID: hostID, agentId: agentId), response)
+        let connectDeadline = min(deadline, started + connectWithin)
+        var lastNudge = ContinuousClock.now - .seconds(10)
+        while session.connection != .connected {
+            guard ContinuousClock.now < connectDeadline, !Task.isCancelled else {
+                log("连接", "\(name)：超时（\(started.elapsedMs) ms，\(session.connection.logName)，已发起 \(session.connectStarts) 次）")
+                throw NotificationAnswer.Failure.unreachable("没能连上“\(name)”")
+            }
+            // Joins a connect under way; after a failed one, tries again at most every 4 s.
+            if ContinuousClock.now - lastNudge >= .seconds(4) {
+                session.reconnectIfNeeded()
+                lastNudge = .now
+            }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        log("连接", "\(name)：已连接（\(started.elapsedMs) ms，\(session.activeRoute?.title ?? "?")，已发起 \(session.connectStarts) 次）")
+
+        let ref = AgentRef(hostID: hostID, agentId: agentId)
+        let listed = session.agentsAreLive ? session.agents[agentId]?.pendingPermissions.first { $0.id == push.requestId } : nil
+        let response = try (listed.map { answer.response(for: $0, push: push) } ?? answer.response(push: push)).get()
+        let remaining = deadline - ContinuousClock.now
+        let timeoutMs = max(2000, min(15000, Int(remaining.components.seconds * 1000) - 500))
+        let sentAt = ContinuousClock.now
+        do {
+            try await respond(requestId: push.requestId, of: ref, response, timeoutMs: timeoutMs)
+        } catch {
+            log("提交", "失败（\(listed == nil ? "按推送" : "按列表")，\(sentAt.elapsedMs) ms）：\(error.localizedDescription)")
+            throw NotificationAnswer.Failure.rejected(error.localizedDescription)
+        }
+        log("提交", "成功（\(listed == nil ? "按推送" : "按列表")，\(sentAt.elapsedMs) ms）")
+    }
+}
+
+extension AppStore.Connection {
+    var logName: String {
+        switch self {
+        case .idle: "未连接"
+        case .connecting: "连接中"
+        case .connected: "已连接"
+        case .disconnected: "已断开"
+        }
     }
 }
