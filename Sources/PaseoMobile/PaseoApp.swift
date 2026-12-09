@@ -5,8 +5,7 @@ import SwiftUI
 @main
 struct PaseoApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var store = AppStore(
-        appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0")
+    @State private var store = AppStore.app
     @State private var router = Router()
     @State private var actions = AgentActions()
     @AppStorage(Pref.theme) private var theme = ThemeChoice.system

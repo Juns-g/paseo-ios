@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = PushCenter.shared
+        UNUserNotificationCenter.current().setNotificationCategories(NotificationResponder.categories)
         return true
     }
 
@@ -122,6 +123,11 @@ extension PushCenter: UNUserNotificationCenterDelegate {
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        // 批准 / 拒绝 / 选项 / 回复 on a permission push: answered in place, the app stays closed.
+        if let press = NotificationResponder.press(from: response) {
+            await NotificationResponder.handle(press)
+            return
+        }
         let target = PushTarget(userInfo: response.notification.request.content.userInfo)
         await MainActor.run { PushCenter.shared.open(target) }
     }
