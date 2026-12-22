@@ -10,12 +10,13 @@ public enum SendBehavior: String, CaseIterable, Sendable {
     case steer
     /// Stop the running turn and start a new one with the message.
     case interrupt
-    /// Hold the message on this phone and send it when the turn ends.
+    /// Queue the message behind the active turn.
     case queue
 
     public enum Decision: Equatable, Sendable {
         case send(steer: Bool)
         case queue
+        case serverQueue
     }
 
     /// The default action, or the alternate one (the send button's long press). Queueing behind a
@@ -127,4 +128,36 @@ public struct FollowUpQueue: Equatable, Sendable {
         paused = nil
         for index in items.indices { items[index].error = nil }
     }
+}
+
+/// A 0.22 send acknowledges admission. Its only explicit delivery status is queued.
+public struct MessageAdmission: Decodable, Sendable {
+    public var deliveryStatus: String?
+    public var guidance: String?
+    public var queued: Bool { deliveryStatus == "queued" }
+}
+
+/// An authoritative snapshot of an agent's server queue, delivered by the SDK sync store.
+public struct ServerQueue: Decodable, Equatable, Sendable {
+    public struct Item: Decodable, Equatable, Sendable, Identifiable {
+        public var id: String
+        public var text: String
+        public var dispatching: Bool
+        public var attachmentCount: Int
+        public var sender: String?
+        public var providerSwitch: String?
+        public var canEdit: Bool { sender == nil && providerSwitch == nil }
+    }
+
+    public var status: String
+    public var error: String?
+    public var held: Bool
+    public var items: [Item]
+    public var isCurrent: Bool { status == "ready" }
+}
+
+/// Attachment objects are retained at the wire boundary when moving a queue row to the composer.
+public struct QueuedDraft: Decodable, Sendable {
+    public let text: String
+    public let attachments: [String]
 }

@@ -122,13 +122,16 @@ struct AgentRow: View {
 /// Monocode's drawer row: one line, the provider's mark where a chat app shows its icon (the
 /// terminal spinner takes its place while the agent works), the title, and a compact age.
 struct CompactAgentRow: View {
+    @Environment(AppStore.self) private var store
     let agent: AgentSummary
     let context: AgentRowContext
 
     var body: some View {
         let cue = AgentCue(agent)
         HStack(spacing: 12) {
-            AgentMark(provider: agent.provider, cue: cue)
+            AgentMark(provider: ModelReference.mark(provider: agent.provider,
+                                                   baseProvider: store.session(for: agent)?.providerBases[agent.provider],
+                                                   model: agent.model), cue: cue)
             Text(agent.displayTitle)
                 .font(.system(size: 17, weight: cue == .unread ? .semibold : .regular))
                 .lineLimit(1)
@@ -216,6 +219,7 @@ private struct CueTime: View {
 /// Branch (with the project when the section doesn't name it) on the left — or, in its colour,
 /// what the agent waits for or why it failed — and the model with its provider's mark on the right.
 private struct AgentRowMeta: View {
+    @Environment(AppStore.self) private var store
     let agent: AgentSummary
     let cue: AgentCue
     let showsProject: Bool
@@ -265,7 +269,9 @@ private struct AgentRowMeta: View {
                     .rowMetaRole(.model)
             }
             // Small and dimmed, so the second line stays lighter than the title.
-            ProviderMark(provider: agent.provider, size: 12)
+            ProviderMark(provider: ModelReference.mark(provider: agent.provider,
+                                                        baseProvider: store.session(for: agent)?.providerBases[agent.provider],
+                                                        model: agent.model), size: 12)
                 .opacity(0.55)
                 .rowMetaRole(.mark)
         }

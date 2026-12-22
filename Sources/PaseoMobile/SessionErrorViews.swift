@@ -140,10 +140,7 @@ struct SessionErrorSheet: View {
 /// asked about from here.
 struct UsageLimitCard: View {
     let info: SessionErrorInfo
-    let onContinue: () async throws -> Void
 
-    @State private var isSending = false
-    @State private var failure: String?
     @State private var showsDetails = false
 
     var body: some View {
@@ -156,28 +153,12 @@ struct UsageLimitCard: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
-            HStack {
-                Button("详情") { showsDetails = true }
-                    .buttonStyle(.plain)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    send()
-                } label: {
-                    ZStack {
-                        Text("继续").opacity(isSending ? 0 : 1)
-                        if isSending { ProgressView() }
-                    }
-                    .font(.subheadline.weight(.medium))
-                }
-                .buttonStyle(.glassProminent)
-                .buttonBorderShape(.capsule)
-                .disabled(isSending)
-            }
+            Button("详情") { showsDetails = true }
+                .buttonStyle(.plain)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
         }
         .cardSurface(tint: .yellow)
-        .failureAlert($failure)
         .sheet(isPresented: $showsDetails) {
             SessionErrorSheet(text: info.details)
         }
@@ -186,21 +167,5 @@ struct UsageLimitCard: View {
     private func summary(now: Date) -> String {
         guard let line = info.resetLine(now: now) else { return info.message }
         return "对话已保存，\(line)"
-    }
-
-    private func send() {
-        isSending = true
-        failure = nil
-        Haptics.play(.light)
-        Task {
-            defer { isSending = false }
-            do {
-                try await onContinue()
-                Haptics.play(.success)
-            } catch {
-                Haptics.play(.warning)
-                failure = failureText(error)
-            }
-        }
     }
 }

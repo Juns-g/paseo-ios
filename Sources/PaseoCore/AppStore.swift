@@ -201,7 +201,15 @@ public final class AppStore {
         let target = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { throw BridgeError.runtime("请输入地址或配对链接") }
         let kind = HostConfig.kind(of: target)
-        let identity = try? await probe(target)
+        let identity: ServerInfo?
+        do {
+            identity = try await probe(target)
+        } catch let error as BridgeError {
+            if case .authentication = error { throw error }
+            identity = nil
+        } catch {
+            identity = nil
+        }
         switch HostMerge.decide(serverId: identity?.serverId, target: target, hosts: hosts, targetOf: hostStore.target(for:)) {
         case .alreadyAdded(let hostID):
             let name = hosts.first { $0.id == hostID }?.name ?? ""
@@ -215,7 +223,8 @@ public final class AppStore {
         case .create:
             let label = name.trimmingCharacters(in: .whitespaces)
             let id = UUID()
-            let host = HostConfig(id: id, name: label.isEmpty ? (kind == .pairing ? "配对主机" : target) : label,
+            let fallbackName = kind == .pairing ? "配对主机" : Self.directHostLabel(target, endpoint: identity?.endpoint)
+            let host = HostConfig(id: id, name: label.isEmpty ? fallbackName : label,
                                   routes: [HostRoute(id: id, kind: kind)], serverId: identity?.serverId)
             try hostStore.setTarget(target, for: id)
             hosts.append(host)
@@ -234,7 +243,7 @@ public final class AppStore {
         guard let host = hosts.first(where: { $0.id == hostID }) else { throw BridgeError.runtime("主机已删除") }
         let identity: ServerInfo
         do {
-            identity = try await probe(target)
+            identity = try await probe(target, serverId: host.serverId)
         } catch {
             throw BridgeError.runtime("无法通过这条线路连接，未添加：\(error.localizedDescription)")
         }
@@ -326,17 +335,24 @@ public final class AppStore {
     }
 
     /// Which daemon a target reaches, on a short-lived runtime of its own.
-    private func probe(_ target: String) async throws -> ServerInfo {
+    private func probe(_ target: String, serverId: String? = nil) async throws -> ServerInfo {
         let bridge = PaseoBridge(onEvent: { _ in })
         try await bridge.start()
         do {
-            let info = try await bridge.probe(target: target, clientId: ProbeIdentity.clientId(for: hostStore.clientId), appVersion: appVersion)
+            let info = try await bridge.probe(target: target, clientId: ProbeIdentity.clientId(for: hostStore.clientId),
+                                              appVersion: appVersion, serverId: serverId)
             await bridge.shutdown()
             return info
         } catch {
             await bridge.shutdown()
             throw error
         }
+    }
+
+    private static func directHostLabel(_ target: String, endpoint: String?) -> String {
+        let source = endpoint ?? (target.contains("://") ? target : "ws://\(target)")
+        guard let url = URLComponents(string: source), let host = url.host, !host.isEmpty else { return "直连主机" }
+        return url.port.map { "\(host):\($0)" } ?? host
     }
 
     public func removeHost(_ id: UUID) {
@@ -640,59 +656,80 @@ public final class AppStore {
 
     // MARK: - Actions, each on the conversation's own host
 
-    public func send(_ text: String, to ref: AgentRef, steer: Bool, messageId: String = UUID().uuidString,
-                     images: [OutgoingImage] = []) async throws {
+    @discardableResult
+    private func send(_ text: String, to ref: AgentRef, behavior: SendBehavior, messageId: String,
+                      images: [OutgoingImage] = [], attachments: [String] = [],
+                      legacyAutoSend: Bool = false) async throws -> SubmitResult {
         let session = try route(ref)
-        sentAt[ref] = .now
-        try await session.send(text, to: ref.agentId, steer: steer, messageId: messageId, images: images)
-        onPromptSent?(ref)
+        let admission = try await session.send(text, to: ref.agentId, behavior: behavior, messageId: messageId,
+                                               images: images, attachments: attachments, legacyAutoSend: legacyAutoSend)
+        if admission.queued { return .queued }
+        if behavior != .queue {
+            sentAt[ref] = .now
+            onPromptSent?(ref)
+        }
+        return behavior == .interrupt ? .sent : .accepted
     }
 
     // MARK: - Sending while a turn runs
 
     public enum SubmitResult: Sendable {
         case sent
-        /// Added to the running turn.
-        case steered
-        /// Held on this phone until the turn ends.
+        /// The host acknowledged the message. For a steer it may have started a new turn.
+        case accepted
         case queued
     }
 
-    /// The composer's send: steer, interrupt or queue as the setting says (or its alternate, the
-    /// long press). A steer goes ahead of anything already queued.
-    /// Images are never queued on the phone (the queue holds text): with images a queue decision
-    /// steers instead. `messageId` is the send's identity, reused when the same send is retried.
     public func submit(_ text: String, to ref: AgentRef, behavior: SendBehavior, alternate: Bool = false,
                        images: [OutgoingImage] = [], messageId: String = UUID().uuidString) async throws -> SubmitResult {
         try await submit(text, to: ref, decision: decide(ref, behavior: behavior, alternate: alternate),
                          images: images, messageId: messageId)
     }
 
-    /// What the composer's send does right now (steer, interrupt or queue). A retry of the same send
-    /// reuses the decision made the first time instead of deciding again.
+    /// Retries reuse the initial behavior and message ID, including the choice of local or server queue.
     public func decide(_ ref: AgentRef, behavior: SendBehavior, alternate: Bool = false) -> SendBehavior.Decision {
         let agent = agent(ref)
-        return behavior.decide(isRunning: agent?.isRunning ?? false,
-                               hasPendingPermission: !(agent?.pendingPermissions.isEmpty ?? true), alternate: alternate)
+        let decision = behavior.decide(isRunning: agent?.isRunning ?? false,
+                                       hasPendingPermission: !(agent?.pendingPermissions.isEmpty ?? true), alternate: alternate)
+        if decision == .queue, sessions[ref.hostID]?.server?.hasServerQueue == true { return .serverQueue }
+        return decision
     }
 
     public func submit(_ text: String, to ref: AgentRef, decision: SendBehavior.Decision,
-                       images: [OutgoingImage] = [], messageId: String) async throws -> SubmitResult {
-        let agent = agent(ref)
-        let isRunning = agent?.isRunning ?? false
+                       images: [OutgoingImage] = [], attachments: [String] = [], messageId: String) async throws -> SubmitResult {
         switch decision {
-        case .queue where !images.isEmpty:
-            try await send(text, to: ref, steer: true, messageId: messageId, images: images)
-            return isRunning ? .steered : .sent
+        case .serverQueue:
+            guard try route(ref).server?.canEnqueue == true else {
+                throw BridgeError.runtime("此主机当前不支持将用户消息加入服务端队列")
+            }
+            return try await send(text, to: ref, behavior: .queue, messageId: messageId, images: images, attachments: attachments)
+        case .queue where !images.isEmpty || !attachments.isEmpty:
+            return try await send(text, to: ref, behavior: .steer, messageId: messageId, images: images, attachments: attachments)
         case .queue:
-            queues[ref, default: FollowUpQueue()].enqueue(text)
-            // The turn may have ended a moment ago.
-            if agent?.isRunning == false { drain(ref) }
+            guard allowsMutations else { throw BridgeError.readOnly(action: "queue") }
+            if queues[ref]?.items.contains(where: { $0.id == messageId }) != true {
+                queues[ref, default: FollowUpQueue()].enqueue(text, id: messageId)
+            }
+            // A saved decision may outlive a host upgrade. Preserve the local message for review.
+            if sessions[ref.hostID]?.server?.hasServerQueue == true { queues[ref]?.pause() }
+            if agent(ref)?.isRunning == false { drain(ref) }
             return .queued
         case .send(let steer):
-            try await send(text, to: ref, steer: steer, messageId: messageId, images: images)
-            return isRunning && steer ? .steered : .sent
+            return try await send(text, to: ref, behavior: steer ? .steer : .interrupt, messageId: messageId,
+                                  images: images, attachments: attachments)
         }
+    }
+
+    public func withdrawServerQueue(_ id: String, of ref: AgentRef, edit: Bool) async throws -> QueuedDraft {
+        try await route(ref).withdrawQueue(agentId: ref.agentId, messageId: id, edit: edit)
+    }
+
+    public func promoteServerQueue(_ id: String, of ref: AgentRef, interrupt: Bool) async throws -> SubmitResult {
+        let result = try await route(ref).promoteQueue(agentId: ref.agentId, messageId: id, behavior: interrupt ? .interrupt : .steer)
+        if result.queued { return .queued }
+        sentAt[ref] = .now
+        onPromptSent?(ref)
+        return .accepted
     }
 
     /// Takes a queued message back into the composer.
@@ -709,13 +746,12 @@ public final class AppStore {
 
     /// "立即引导": sends one queued message into the running turn (or starts one) now.
     public func sendQueuedNow(_ id: String, of ref: AgentRef) async throws -> SubmitResult {
-        guard let message = queues[ref]?.take(id) else { return .sent }
-        let isRunning = agent(ref)?.isRunning ?? false
+        guard let message = queues[ref]?.take(id) else { throw BridgeError.runtime("该消息已离开本机队列") }
         do {
-            try await send(message.text, to: ref, steer: true, messageId: message.id)
+            let result = try await send(message.text, to: ref, behavior: .steer, messageId: message.id)
             queues[ref]?.delivered(message.id)
             tidyQueue(ref)
-            return isRunning ? .steered : .sent
+            return result
         } catch {
             queues[ref]?.failed(message.id, error: error.localizedDescription)
             throw error
@@ -732,12 +768,13 @@ public final class AppStore {
     /// the official app it steers, so a turn the agent starts on its own in that moment absorbs it,
     /// and its id is the daemon's message id, so a retry never sends it twice.
     private func drain(_ ref: AgentRef) {
-        guard let agent = agent(ref), !agent.isArchived,
+        guard let session = sessions[ref.hostID], session.server?.hasServerQueue != true,
+              let agent = agent(ref), !agent.isArchived,
               let message = queues[ref]?.takeNext(isRunning: agent.isRunning, hasPendingPermission: !agent.pendingPermissions.isEmpty)
         else { return }
         Task {
             do {
-                try await send(message.text, to: ref, steer: true, messageId: message.id)
+                try await send(message.text, to: ref, behavior: .steer, messageId: message.id, legacyAutoSend: true)
                 queues[ref]?.delivered(message.id)
                 tidyQueue(ref)
             } catch {

@@ -18,6 +18,11 @@ public final class HostSession {
     /// pending permissions are current and answerable.
     public private(set) var agentsAreLive = false
     public private(set) var server: ServerInfo?
+    public private(set) var providerChildren: [String: ProviderChildren] = [:]
+    private var providerChildRevisions: [ProviderChildRef: Int] = [:]
+    private var providerParentRevisions: [String: Int] = [:]
+    public private(set) var providerBases: [String: String] = [:]
+    public private(set) var serverQueues: [String: ServerQueue] = [:]
     /// Live, unarchived agents, stamped with this host's id.
     public private(set) var agents: [String: AgentSummary] = [:]
     /// workspaceId → pinnedAt (ms) for pinned workspaces.
@@ -294,7 +299,7 @@ public final class HostSession {
                 group.addTask {
                     do {
                         return .done(index, try await bridge.attempt(slot: slot, target: target, clientId: clientId,
-                                                                     appVersion: appVersion, reconnect: reconnect), nil)
+                                                                     appVersion: appVersion, reconnect: reconnect, serverId: expected), nil)
                     } catch {
                         return .done(index, nil, error.localizedDescription)
                     }
@@ -368,6 +373,7 @@ public final class HostSession {
         if coldStart == nil, let started = bridgeStartedAt {
             coldStart = ColdStart(transport: info.transport, connectedMs: started.elapsedMs, firstListMs: nil)
         }
+        Task { [weak self] in _ = try? await self?.providers(cwd: nil) }
         // Pins, and workspace titles as they change (a rename elsewhere, a generated title). Started
         // alongside the list: over a relay each page takes seconds, and pins arrive page by page.
         let pinsTask = Task { [weak self] in
@@ -376,6 +382,8 @@ public final class HostSession {
         do {
             try await bridge.listAgents()
             for agentId in openAgents {
+                try? await bridge.watchProviderChildren(agentId)
+                try? await bridge.watchQueue(agentId)
                 _ = try? await bridge.openTimeline(agentId: agentId)
             }
             // A new route is a new client: its terminals need subscribing again, with a restore.
@@ -442,7 +450,7 @@ public final class HostSession {
                 routeStatus[routeID] = .connecting
                 group.addTask {
                     do {
-                        let info = try await bridge.probe(target: target, clientId: clientId, appVersion: appVersion)
+                        let info = try await bridge.probe(target: target, clientId: clientId, appVersion: appVersion, serverId: expected)
                         let foreign = expected != nil && info.serverId != nil && info.serverId != expected
                         return (routeID, foreign ? .unreachable("连到的不是这台主机的守护进程") : .reachable(connectMs: info.connectMs))
                     } catch {
@@ -535,6 +543,25 @@ public final class HostSession {
                 scheduleFailover()
             default: break
             }
+        case .serverInfo(let info):
+            guard !replacingClient, activeRouteID != nil else { return }
+            let gainedQueue = server?.hasServerQueue != true && info.hasServerQueue == true
+            let gainedChildren = server?.canProviderChildren != true && info.canProviderChildren == true
+            let regainedDirectory = server?.canStandalone != true && info.canStandalone == true
+            server = info
+            if gainedQueue || gainedChildren || regainedDirectory {
+                Task {
+                    guard let bridge = try? await connectedBridge() else { return }
+                    if regainedDirectory {
+                        try? await bridge.listAgents()
+                        try? await bridge.listPins()
+                    }
+                    for agentId in openAgents {
+                        if gainedQueue { try? await bridge.watchQueue(agentId) }
+                        if gainedChildren { try? await bridge.watchProviderChildren(agentId) }
+                    }
+                }
+            }
         case .agents(let reset, let upserts, let removals):
             var pruned = false
             for agent in upserts where seen.prune(agent) { pruned = true }
@@ -573,6 +600,18 @@ public final class HostSession {
             } else {
                 model.buffer.upsert(rows, epoch: epoch)
             }
+        case .providerChildren(let parentId, let list):
+            if openAgents.contains(parentId) { providerChildren[parentId] = list }
+        case .providerChildChanged(let parentId, let childId):
+            guard openAgents.contains(parentId) else { return }
+            if let childId {
+                let ref = ProviderChildRef(parent: AgentRef(hostID: id, agentId: parentId), childId: childId)
+                providerChildRevisions[ref, default: 0] += 1
+            } else {
+                providerParentRevisions[parentId, default: 0] += 1
+            }
+        case .serverQueue(let agentId, let queue):
+            if openAgents.contains(agentId) { serverQueues[agentId] = queue }
         case .timelineError(let agentId, let error):
             timelines[agentId]?.error = error
         case .workspaceName(let workspaceId, let name):
@@ -707,6 +746,9 @@ public final class HostSession {
         // While disconnected, connect() opens it once the socket is back.
         guard connection == .connected, let bridge = try? await bridgeReady?.value else { return }
         openStartedAt[agentId] = .now
+        try? await bridge.watchProviderChildren(agentId)
+        try? await bridge.watchQueue(agentId)
+        guard openAgents.contains(agentId) else { return }
         do {
             try await bridge.openTimeline(agentId: agentId)
         } catch {
@@ -721,10 +763,35 @@ public final class HostSession {
 
     public func close(_ agentId: String) {
         openAgents.remove(agentId)
+        serverQueues[agentId] = nil
+        providerChildren[agentId] = nil
+        providerParentRevisions[agentId] = nil
+        providerChildRevisions = providerChildRevisions.filter { $0.key.parent.agentId != agentId }
         if let model = timelines.removeValue(forKey: agentId), model.isLive {
             cache.saveTimeline(model.buffer, agentId: agentId)
         }
-        Task { try? await bridgeReady?.value.closeTimeline(agentId: agentId) }
+        Task {
+            guard !openAgents.contains(agentId) else { return }
+            try? await bridgeReady?.value.unwatchProviderChildren(agentId)
+            try? await bridgeReady?.value.unwatchQueue(agentId)
+            try? await bridgeReady?.value.closeTimeline(agentId: agentId)
+        }
+    }
+
+    public func providerChildRevision(_ ref: ProviderChildRef) -> Int {
+        guard ref.parent.hostID == id else { return 0 }
+        return (providerChildRevisions[ref] ?? 0) + (providerParentRevisions[ref.parent.agentId] ?? 0)
+    }
+
+    public func refreshProviderChildren(_ parentId: String) async throws {
+        try await connectedBridge().watchProviderChildren(parentId)
+    }
+
+    public func providerChildTimeline(_ ref: ProviderChildRef, before: String? = nil, after: String? = nil) async throws -> ProviderChildPage {
+        guard ref.parent.hostID == id else { throw BridgeError.runtime("子任务属于另一台主机") }
+        return try await connectedBridge().providerChildTimeline(parentId: ref.parent.agentId, childId: ref.childId,
+                                                                direction: before != nil ? "before" : after != nil ? "after" : "tail",
+                                                                cursor: before ?? after)
     }
 
     public func loadOlder(_ agentId: String) async {
@@ -761,7 +828,9 @@ public final class HostSession {
     }
 
     public func providers(cwd: String?) async throws -> [ProviderInfo] {
-        try await connectedBridge().providers(cwd: cwd)
+        let entries = try await connectedBridge().providers(cwd: cwd)
+        for entry in entries { providerBases[entry.id] = entry.baseProvider }
+        return entries
     }
 
     public func workspaceChoices(projectId: String) async throws -> [WorkspaceOption] {
@@ -787,8 +856,18 @@ public final class HostSession {
 
     // MARK: - Actions
 
-    func send(_ text: String, to agentId: String, steer: Bool, messageId: String, images: [OutgoingImage] = []) async throws {
-        try await mutatingBridge().sendMessage(agentId: agentId, text: text, steer: steer, messageId: messageId, images: images)
+    func send(_ text: String, to agentId: String, behavior: SendBehavior, messageId: String,
+              images: [OutgoingImage], attachments: [String], legacyAutoSend: Bool) async throws -> MessageAdmission {
+        try await mutatingBridge().sendMessage(agentId: agentId, text: text, behavior: behavior, messageId: messageId,
+                                               images: images, attachments: attachments, legacyAutoSend: legacyAutoSend)
+    }
+
+    func withdrawQueue(agentId: String, messageId: String, edit: Bool) async throws -> QueuedDraft {
+        try await mutatingBridge().withdrawQueue(agentId: agentId, messageId: messageId, edit: edit)
+    }
+
+    func promoteQueue(agentId: String, messageId: String, behavior: SendBehavior) async throws -> MessageAdmission {
+        try await mutatingBridge().promoteQueue(agentId: agentId, messageId: messageId, behavior: behavior)
     }
 
     /// Rewinds to a prompt. A conversation rewind changes the timeline, so an open one is read again.

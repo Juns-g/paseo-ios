@@ -11,9 +11,9 @@ The conversation screen's native UIKit transcript, list rows, running cues and c
 
 ## Overview
 
-The protocol and its encryption are **not rewritten in Swift**. The official `@getpaseo/client` SDK (pinned
-at `0.14.0-beta.2`) is bundled by esbuild into one IIFE and runs in JavaScriptCore on a dedicated serial
-queue; Swift only provides the host APIs the SDK needs.
+The official `@getpaseo/client` SDK (pinned
+at `0.22.0`) is bundled by esbuild into one IIFE and runs in JavaScriptCore on a dedicated serial
+queue. Swift provides the host APIs, including CryptoKit signing with a device-only Keychain identity.
 
 ```
 ┌──────────────────────── SwiftUI (main thread) ─────────────────────┐
@@ -186,12 +186,11 @@ The terminal screen and a conversation on the phone hide the tab bar.
   `sendBehavior` and queue).
   - 设置 › 行为 › 运行中发送 chooses between steering the current turn (default), interrupting and sending,
     or queueing. A long press on send uses the other one.
-  - Queued messages live in this device's memory and show above the composer. When the turn ends they are
-    sent in order as steers; the message id is the daemon's message id, so a retry never duplicates.
-  - Each queued message can be steered now, taken back into the composer, or removed.
-  - Stopping a turn or a failed send pauses the queue until 继续 / 重试.
-  - Nothing is queued while an approval or question is pending (it would be stuck behind it).
-  - A successful steer briefly shows "已引导到当前回合".
+  - On hosts with `agentMessageQueue`, the SDK syncs the authoritative queue. The host acknowledges
+    acceptance or queueing. Its acknowledgement does not report whether a provider steered or started a turn.
+  - The queue supports promotion, withdrawal and editing of user messages with their source attachments.
+    Older hosts keep the local queue. Previously queued local messages need manual review after a host upgrades.
+  - The host may hold its queue after a stop. Sending a queued message now uses the host's promote operation.
 
 ## List
 
@@ -312,9 +311,9 @@ phase and `ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon`. Xcode then compiles `A
 | `__native.base64` | Image bytes on their way to Swift | One native copy instead of a per-character JS loop |
 | `__native.term` | Terminal output and restores on their way to Swift | Bytes copied once into `Data`, batched to the main thread per burst (not an SDK need; the bridge's own channel) |
 
-The SDK's 10 MB zod-aot validator is replaced by **the same official runtime Zod schema**
-(`js/src/ws-outbound-validation.ts`). Validation is not relaxed, and the bundle shrinks from 5.1 MB to
-about 870 KB.
+The bundle uses the release's runtime Zod schema and unknown-variant handling
+(`js/src/ws-outbound-validation.ts`). The build adds the reference revision's provider inheritance
+field to the schema. The DeviceAuth handshake runs inside the SDK transport with a native Ed25519 signer.
 
 ## Directory map
 
@@ -400,10 +399,12 @@ PASEO_PAIRING="$(paseo daemon pair --json | python3 -c 'import json,sys;print(js
 
 ## Status
 
+The device checks below are from earlier app versions. The 0.22.0 bridge has isolated fixture coverage.
+
 | Area | State |
 | --- | --- |
-| JS bundle (esbuild IIFE, about 870 KB) | ✅ |
-| PaseoCore unit tests (macOS) | ✅ 182 tests |
+| JS bundle (esbuild IIFE, about 1 MiB) | ✅ |
+| PaseoCore tests (macOS) | ✅ unit and JavaScriptCore fixture tests |
 | iOS build and install | ✅ tested on an iPhone 17 Pro (iOS 27) and an iPad Pro 11-inch (M5, iPadOS 27.2) |
 | List: pins, grouping / sort / filters / search, swipe actions, context menus, hiding, archived, sub-agent folding | ✅ |
 | Conversation: native transcript, folded work, live progress, Markdown, inline images, composer, mode / model / thinking, approval / question / error / usage-limit cards, turn details, steer / interrupt / queue | ✅ |
@@ -413,4 +414,4 @@ PASEO_PAIRING="$(paseo daemon pair --json | python3 -c 'import json,sys;print(js
 | Terminals and read-only file browser | ✅ tried on an iPhone 17 Pro (terminal, Ctrl under Pinyin, files) |
 | Tabs (对话 / 文件 / 终端 / 更多), host and workspace switchers, host overview | 🟡 iOS build only, not yet tried on a device |
 | Push, Live Activities, route pinning, CJK bold / math fallback / code copy | 🟡 iOS build only; push needs the App ID capability |
-| Sending files, worktree isolation and start branch, archiving or detaching sub-agents from the parent | ✗ not yet |
+| Sending arbitrary files, archiving or detaching sub-agents from the parent | ✗ not yet |

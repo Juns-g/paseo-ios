@@ -6,8 +6,8 @@
     "build": "node build.mjs"
   },
   "dependencies": {
-    "@getpaseo/client": "0.14.0-beta.2",
-    "@getpaseo/protocol": "0.14.0-beta.2"
+    "@getpaseo/client": "0.22.0",
+    "@getpaseo/protocol": "0.22.0"
   },
   "devDependencies": {
     "esbuild": "0.28.2"

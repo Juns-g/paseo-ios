@@ -410,12 +410,18 @@ public struct ServerInfo: Codable, Equatable, Sendable {
     public var version: String?
     public var transport: String
     public var sdkVersion: String
+    public var endpoint: String?
+    public var deviceAuthenticated: Bool?
     /// The host supports `setWorkspacePinned` / `markWorkspaceUnread`.
     public var canPin: Bool
     public var canMarkUnread: Bool
     /// The daemon advertises `workspaceMultiplicity` (v0.1.97+): a new conversation may join an
     /// existing workspace or start in a worktree. Optional so older caches still decode.
     public var canWorkspaces: Bool?
+    public var canStandalone: Bool?
+    public var hasServerQueue: Bool?
+    public var canEnqueue: Bool?
+    public var canProviderChildren: Bool?
     /// How long this route took to connect (attempts and probes; nil once adopted).
     public var connectMs: Int?
 }
@@ -455,6 +461,7 @@ public struct ThinkingOption: Codable, Hashable, Sendable, Identifiable {
 public struct ModelInfo: Codable, Hashable, Sendable, Identifiable {
     public var id: String
     public var label: String
+    public var aliases: [String]? = nil
     public var isDefault: Bool
     public var defaultThinkingOptionId: String?
     public var thinkingOptions: [ThinkingOption]
@@ -463,6 +470,7 @@ public struct ModelInfo: Codable, Hashable, Sendable, Identifiable {
 public struct ProviderInfo: Codable, Hashable, Sendable, Identifiable {
     public var id: String
     public var label: String
+    public var baseProvider: String? = nil
     /// "ready", "loading", "error" or "unavailable".
     public var status: String
     public var enabled: Bool
@@ -475,8 +483,8 @@ public struct ProviderInfo: Codable, Hashable, Sendable, Identifiable {
 
 /// What a new conversation starts with.
 public struct LaunchRequest: Codable, Hashable, Sendable {
-    public var projectId: String
-    public var path: String
+    public var projectId: String?
+    public var path: String?
     public var provider: String
     public var model: String?
     public var modeId: String?
@@ -488,11 +496,11 @@ public struct LaunchRequest: Codable, Hashable, Sendable {
     public var idempotencyKey: String?
     public var images: [OutgoingImage]?
 
-    public init(project: ProjectInfo, provider: String, model: String?, modeId: String?, thinkingOptionId: String?,
+    public init(project: ProjectInfo?, provider: String, model: String?, modeId: String?, thinkingOptionId: String?,
                 prompt: String, workspace: WorkspaceChoice? = nil, idempotencyKey: String? = nil,
                 images: [OutgoingImage]? = nil) {
-        projectId = project.id
-        path = project.path
+        projectId = project?.id
+        path = project?.path
         self.provider = provider
         self.model = model
         self.modeId = modeId
@@ -513,8 +521,12 @@ public struct OlderPage: Codable, Sendable {
 /// Coalesced pushes from the JS facade.
 public enum BridgeEvent: Decodable, Sendable {
     case connection(status: String, error: String?)
+    case serverInfo(ServerInfo)
     case agents(reset: Bool, upserts: [AgentSummary], removals: [String])
     case timeline(agentId: String, epoch: String, reset: Bool, rows: [TimelineRow], hasOlder: Bool?)
+    case providerChildren(parentId: String, list: ProviderChildren)
+    case providerChildChanged(parentId: String, childId: String?)
+    case serverQueue(agentId: String, queue: ServerQueue)
     case timelineError(agentId: String, error: String)
     /// Pinned workspaces: workspaceId → pinnedAt (ms), nil for unpinned.
     case pins(reset: Bool, pins: [String: Double?])
@@ -522,7 +534,7 @@ public enum BridgeEvent: Decodable, Sendable {
     case workspaceName(workspaceId: String, name: String)
 
     private enum Key: String, CodingKey {
-        case type, status, error, reset, upserts, removals, agentId, epoch, rows, hasOlder, pins, workspaceId, name
+        case type, status, error, reset, queue, info, parentId, childId, children, loading, upserts, removals, agentId, epoch, rows, hasOlder, pins, workspaceId, name
     }
 
     public init(from decoder: Decoder) throws {
@@ -531,6 +543,8 @@ public enum BridgeEvent: Decodable, Sendable {
         case "connection":
             self = .connection(status: try c.decode(String.self, forKey: .status),
                                error: try c.decodeIfPresent(String.self, forKey: .error))
+        case "serverInfo":
+            self = .serverInfo(try c.decode(ServerInfo.self, forKey: .info))
         case "agents":
             self = .agents(reset: try c.decode(Bool.self, forKey: .reset),
                            upserts: try c.decode([AgentSummary].self, forKey: .upserts),
@@ -541,6 +555,19 @@ public enum BridgeEvent: Decodable, Sendable {
                              reset: try c.decode(Bool.self, forKey: .reset),
                              rows: try c.decode([TimelineRow].self, forKey: .rows),
                              hasOlder: try c.decodeIfPresent(Bool.self, forKey: .hasOlder))
+        case "providerChildren":
+            let parent = try c.decode(String.self, forKey: .parentId)
+            let children = try c.decode([ProviderChild].self, forKey: .children)
+            self = .providerChildren(parentId: parent, list: ProviderChildren(
+                children: children.filter { $0.parentAgentId == parent }, loading: try c.decode(Bool.self, forKey: .loading),
+                error: try c.decodeIfPresent(String.self, forKey: .error)
+            ))
+        case "providerChildChanged":
+            self = .providerChildChanged(parentId: try c.decode(String.self, forKey: .parentId),
+                                         childId: try c.decodeIfPresent(String.self, forKey: .childId))
+        case "serverQueue":
+            self = .serverQueue(agentId: try c.decode(String.self, forKey: .agentId),
+                                queue: try c.decode(ServerQueue.self, forKey: .queue))
         case "timelineError":
             self = .timelineError(agentId: try c.decode(String.self, forKey: .agentId),
                                   error: try c.decode(String.self, forKey: .error))
@@ -559,12 +586,13 @@ public enum BridgeEvent: Decodable, Sendable {
 public enum BridgeError: LocalizedError, Sendable {
     case runtime(String)
     case remote(String)
+    case authentication(String)
     /// A daemon write refused because the session is read-only (DEBUG automation); names the call.
     case readOnly(action: String)
 
     public var errorDescription: String? {
         switch self {
-        case .runtime(let message), .remote(let message): message
+        case .runtime(let message), .remote(let message), .authentication(let message): message
         case .readOnly: "只读模式：不会修改守护进程"
         }
     }

@@ -140,7 +140,7 @@ private let read = ToolInfo(name: "Read", kind: "read", status: "completed", sum
     #expect(ModelName.display("claude-opus-5-5") == "Opus 5.5")
     #expect(ModelName.display("custom:gateway:claude-opus-5-5") == "Opus 5.5")
     #expect(ModelName.display("openai-codex:gpt-6.1-sol") == "GPT-6.1 Sol")
-    #expect(ModelName.display("gateway/gemini-3.8-flash-high") == "Gemini 3.8 Flash High")
+    #expect(ModelName.display("gateway/gemini-3.8-flash-high") == "gateway/gemini-3.8-flash-high")
     #expect(ModelName.display("claude-sonnet-4-5-20250929") == "Sonnet 4.5")
     #expect(ModelName.display("") == nil)
 }
@@ -215,4 +215,22 @@ private let read = ToolInfo(name: "Read", kind: "read", status: "completed", sum
     #expect(!failed.contains { $0.plainText == "已停止" })
     let settling = TranscriptProjector().rows(for: TranscriptInput(items: items, isRunning: false, now: 4_000))
     #expect(!settling.contains { $0.plainText == "已停止" })
+}
+
+@Test func routedModelPresentationPreservesFullIdentityAndSearch() {
+    let first = ModelReference("custom-fixture:west/gpt-6")
+    let other = ModelReference("custom-fixture:east/gpt-6")
+    #expect(first.id != other.id && first.model == other.model)
+    #expect(first.route == "west" && other.route == "east")
+    #expect(ModelName.display(first.id) == "GPT-6")
+    #expect(ModelReference("custom-fixture:west/vendor/model").model == "vendor/model")
+    #expect(ModelReference("custom-fixture:west/vendor/model") != ModelReference("custom-fixture:west/other/model"))
+    #expect(ModelReference.matches("east", id: other.id, label: "GPT 6"))
+    #expect(!ModelReference.matches("east", id: first.id, label: "GPT 6"))
+    #expect(ModelReference.matches("friendly alias", id: first.id, label: "GPT 6", aliases: ["Friendly Alias"]))
+    #expect(ModelReference.mark(provider: "custom-fixture", model: first.id) == "codex")
+    #expect(ModelReference.mark(provider: "custom-fixture", model: "route:gateway/claude-opus-5") == "claude")
+    #expect(ModelReference.mark(provider: "custom-fixture", model: "route:gateway/gemini-3") == "gemini")
+    #expect(ModelReference.mark(provider: "custom-fixture", baseProvider: "antigravity", model: first.id) == "antigravity")
+    #expect(ModelReference.mark(provider: "custom-fixture", model: "alias", aliases: ["grok-4"]) == "grok")
 }

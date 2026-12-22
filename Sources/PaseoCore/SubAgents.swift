@@ -149,3 +149,57 @@ public struct SubAgentFamily: Sendable {
                       isWorkspace: members.contains { siblings.contains($0.key) })
     }
 }
+
+/// Provider-native identities are only meaningful within a parent conversation and its host.
+public struct ProviderChildRef: Hashable, Sendable {
+    public let parent: AgentRef
+    public let childId: String
+
+    public init(parent: AgentRef, childId: String) {
+        self.parent = parent
+        self.childId = childId
+    }
+}
+
+public struct ProviderChild: Decodable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let parentAgentId: String
+    public let parentSubagentId: String?
+    public let provider: String
+    public let title: String?
+    public let description: String?
+    public let subtitle: String?
+    public let status: String
+    public let updatedAt: String
+
+    public var name: String {
+        [title, description, subtitle].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? "子任务"
+    }
+
+    public var statusLabel: String {
+        switch status {
+        case "running": "运行中"
+        case "completed": "已完成"
+        case "failed": "失败"
+        case "canceled": "已取消"
+        default: status
+        }
+    }
+}
+
+public struct ProviderChildren: Equatable, Sendable {
+    public let children: [ProviderChild]
+    public let loading: Bool
+    public let error: String?
+}
+
+public struct ProviderChildPage: Decodable, Sendable {
+    public let epoch: String
+    public let reset: Bool
+    public let start: String?
+    public let end: String?
+    public let hasOlder: Bool
+    public let hasNewer: Bool
+    public let rows: [TimelineRow]
+}

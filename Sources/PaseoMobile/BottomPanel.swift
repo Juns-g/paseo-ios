@@ -41,10 +41,7 @@ struct BottomPanel: View {
                     .id(prompt.token)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             } else if let limit = usageLimit {
-                UsageLimitCard(info: limit) {
-                    guard let ref = agent.ref else { return }
-                    try await store.send("继续", to: ref, steer: false)
-                }
+                UsageLimitCard(info: limit)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             Composer(agent: agent)
@@ -83,9 +80,10 @@ private struct Composer: View {
     @State private var failure: String?
     @State private var providers: [ProviderInfo] = []
     @State private var launch = LaunchPreferences.load()
-    /// The "sent to the running turn" note, by sequence so a newer one outlives an older timer.
-    @State private var steerHint: Int?
-    @State private var steers = 0
+    @State private var showsModels = false
+    @State private var sendHint: String?
+    @State private var hintSequence = 0
+    @State private var sourceAttachments: [String] = []
     @State private var images: [ImageAttachment] = []
     @State private var showsPhotoPicker = false
     @State private var pickedPhotos: [PhotosPickerItem] = []
@@ -97,17 +95,26 @@ private struct Composer: View {
     private struct SendInput: Hashable, Sendable {
         var text: String
         var images: [UUID]
+        var sourceAttachments: [String]
         var alternate: Bool
     }
 
     var body: some View {
         VStack(spacing: 8) {
-            if let ref = agent.ref, let queue = store.queues[ref] {
-                QueueShelf(ref: ref, queue: queue, isRunning: agent.isRunning, onEdit: edit, onSteered: showSteerHint)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            if let ref = agent.ref, let session = store.session(for: agent) {
+                if let queue = session.serverQueues[ref.agentId], !queue.items.isEmpty || queue.error != nil {
+                    ServerQueueShelf(ref: ref, queue: queue, interrupt: behavior == .interrupt,
+                                     canAct: store.allowsMutations && session.connection == .connected && !agent.isArchived,
+                                     onEdit: restore, onResult: showSendHint)
+                }
+                if let queue = store.queues[ref] {
+                    QueueShelf(ref: ref, queue: queue, isRunning: agent.isRunning,
+                               needsManualSend: session.server?.hasServerQueue == true, onEdit: edit, onResult: showSendHint)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
-            if steerHint != nil {
-                Label("已引导到当前回合", systemImage: "checkmark")
+            if let sendHint {
+                Label(sendHint, systemImage: "checkmark")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -119,11 +126,15 @@ private struct Composer: View {
                 AttachmentStrip(images: images) { removed in images.removeAll { $0.id == removed.id } }
                     .transition(.opacity)
             }
+            if !sourceAttachments.isEmpty {
+                Button("\(sourceAttachments.count) 个附件 · 移除", systemImage: "paperclip") { sourceAttachments = [] }
+                    .font(.footnote)
+            }
             ComposerBar(
                 text: $text,
                 placeholder: placeholder,
-                showsStop: agent.isRunning && trimmed.isEmpty && images.isEmpty,
-                canSend: !trimmed.isEmpty || !images.isEmpty,
+                showsStop: agent.isRunning && trimmed.isEmpty && images.isEmpty && sourceAttachments.isEmpty,
+                canSend: !trimmed.isEmpty || !images.isEmpty || !sourceAttachments.isEmpty,
                 isBusy: isSending,
                 flagsPlus: (contextUsage ?? 0) > 0.85,
                 alternateTitle: behavior.alternateTitle(isRunning: agent.isRunning, hasPendingPermission: !agent.pendingPermissions.isEmpty),
@@ -136,9 +147,14 @@ private struct Composer: View {
             }
         }
         .animation(.snappy, value: agent.ref.flatMap { store.queues[$0] })
-        .animation(.easeOut(duration: 0.25), value: steerHint)
+        .animation(.easeOut(duration: 0.25), value: sendHint)
         .animation(.snappy, value: images.map(\.id))
         .failureAlert($failure)
+        .sheet(isPresented: $showsModels) {
+            ModelPicker(providerId: agent.provider, provider: provider, selected: agent.model, preferences: $launch) {
+                change(.model, to: $0)
+            }
+        }
         .photosPicker(
             isPresented: $showsPhotoPicker,
             selection: $pickedPhotos,
@@ -185,7 +201,8 @@ private struct Composer: View {
         }
         let message = trimmed
         let held = images
-        let input = SendInput(text: message, images: held.map(\.id), alternate: alternate)
+        let attachments = sourceAttachments
+        let input = SendInput(text: message, images: held.map(\.id), sourceAttachments: attachments, alternate: alternate)
         // A retry of the same send keeps its message id and the steer / interrupt / queue decided first.
         let decision = identity.existingKey(for: input) != nil
             ? (sentDecision ?? store.decide(ref, behavior: behavior, alternate: alternate))
@@ -194,12 +211,13 @@ private struct Composer: View {
         sentDecision = decision
         perform(.light) {
             let result = try await store.submit(message, to: ref, decision: decision,
-                                                images: held.map(\.outgoing), messageId: messageId)
+                                                images: held.map(\.outgoing), attachments: attachments, messageId: messageId)
             identity.reset()
             sentDecision = nil
             text = ""
             images.removeAll { image in held.contains { $0.id == image.id } }
-            if result == .steered { showSteerHint() }
+            sourceAttachments = []
+            showSendHint(result)
         }
     }
 
@@ -208,14 +226,22 @@ private struct Composer: View {
         text = trimmed.isEmpty ? queued : "\(text)\n\(queued)"
     }
 
-    /// The message left the composer for the running turn; say where it went, briefly.
-    private func showSteerHint() {
-        steers += 1
-        let id = steers
-        steerHint = id
+    private func restore(_ draft: QueuedDraft) {
+        edit(draft.text)
+        sourceAttachments += draft.attachments
+    }
+
+    private func showSendHint(_ result: AppStore.SubmitResult) {
+        switch result {
+        case .sent: return
+        case .accepted: sendHint = "主机已接受消息"
+        case .queued: sendHint = "已加入队列"
+        }
+        hintSequence += 1
+        let sequence = hintSequence
         Task {
             try? await Task.sleep(for: .seconds(1.5))
-            if steerHint == id { steerHint = nil }
+            if hintSequence == sequence { sendHint = nil }
         }
     }
 
@@ -242,7 +268,7 @@ private struct Composer: View {
     private var model: ModelInfo? { provider?.models.first { $0.id == agent.model } }
 
     private var hasSettings: Bool {
-        contextUsage != nil || agent.modes.count > 1 || (provider?.models.count ?? 0) > 1 || (model?.thinkingOptions.count ?? 0) > 1
+        contextUsage != nil || agent.modes.count > 1 || (agent.model != nil || !(provider?.models.isEmpty ?? true)) || (model?.thinkingOptions.count ?? 0) > 1
     }
 
     @ViewBuilder private var plusMenu: some View {
@@ -271,11 +297,11 @@ private struct Composer: View {
                 Label("模式：\(agent.modeLabel ?? "未设置")", systemImage: "dial.medium")
             }
         }
-        if let provider, provider.models.count > 1 {
-            Menu {
-                ModelChoices(provider: provider, selected: agent.model, preferences: $launch) { change(.model, to: $0) }
+        if agent.model != nil || !(provider?.models.isEmpty ?? true) {
+            Button {
+                showsModels = true
             } label: {
-                Label("模型：\(model?.label ?? agent.model ?? "未设置")", systemImage: "cpu")
+                Label("模型：\(ModelName.display(agent.model) ?? "未设置")", systemImage: "cpu")
             }
         }
         if let options = model?.thinkingOptions, options.count > 1 {
@@ -317,8 +343,9 @@ private struct QueueShelf: View {
     let ref: AgentRef
     let queue: FollowUpQueue
     let isRunning: Bool
+    let needsManualSend: Bool
     let onEdit: (String) -> Void
-    let onSteered: () -> Void
+    let onResult: (AppStore.SubmitResult) -> Void
     @Environment(AppStore.self) private var store
     @State private var failure: String?
 
@@ -338,17 +365,21 @@ private struct QueueShelf: View {
 
     @ViewBuilder private var header: some View {
         HStack(spacing: 6) {
-            switch queue.paused {
-            case .failed?:
-                Label("有消息未能发送", systemImage: "exclamationmark.circle")
-                    .foregroundStyle(.orange)
-            case .stopped?:
-                Label("队列已在停止后暂停", systemImage: "pause.circle")
-            case nil:
-                Label("排队 \(queue.items.count + (queue.inFlight == nil ? 0 : 1)) 条，回合结束后依次发送", systemImage: "text.line.first.and.arrowtriangle.forward")
+            if needsManualSend {
+                Label("升级前的本机队列 · 请手动发送", systemImage: "pause.circle")
+            } else {
+                switch queue.paused {
+                case .failed?:
+                    Label("有消息未能发送", systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.orange)
+                case .stopped?:
+                    Label("队列已在停止后暂停", systemImage: "pause.circle")
+                case nil:
+                    Label("排队 \(queue.items.count + (queue.inFlight == nil ? 0 : 1)) 条，回合结束后依次发送", systemImage: "text.line.first.and.arrowtriangle.forward")
+                }
             }
             Spacer(minLength: 8)
-            if let paused = queue.paused {
+            if !needsManualSend, let paused = queue.paused {
                 Button(paused == .failed ? "重试" : "继续") {
                     Haptics.play(.light)
                     store.resumeQueue(ref)
@@ -406,7 +437,7 @@ private struct QueueShelf: View {
         Haptics.play(.light)
         Task {
             do {
-                if try await store.sendQueuedNow(message.id, of: ref) == .steered { onSteered() }
+                onResult(try await store.sendQueuedNow(message.id, of: ref))
             } catch {
                 failure = failureText(error)
             }
@@ -414,42 +445,181 @@ private struct QueueShelf: View {
     }
 }
 
+private struct ServerQueueShelf: View {
+    let ref: AgentRef
+    let queue: ServerQueue
+    let interrupt: Bool
+    let canAct: Bool
+    let onEdit: (QueuedDraft) -> Void
+    let onResult: (AppStore.SubmitResult) -> Void
+    @Environment(AppStore.self) private var store
+    @State private var busy: String?
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(queue.held ? "主机队列已暂停" : "主机队列 · \(queue.items.count) 条",
+                      systemImage: queue.held ? "pause.circle" : "text.line.first.and.arrowtriangle.forward")
+                Spacer()
+                if queue.held, let first = queue.items.first, !first.dispatching {
+                    Button("继续") { promote(first) }.disabled(!enabled)
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            if let error = queue.error {
+                Text(error).font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(queue.items) { item in
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let sender = item.sender { Text(sender).font(.caption).foregroundStyle(.secondary) }
+                        if !item.text.isEmpty { Text(item.text).font(.subheadline).lineLimit(2) }
+                        if item.attachmentCount > 0 {
+                            Label("\(item.attachmentCount) 个附件", systemImage: "paperclip").font(.caption)
+                        }
+                        if let provider = item.providerSwitch {
+                            Text("发送时切换到 \(provider)").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if item.dispatching || busy == item.id {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Button("立即发送") { promote(item) }
+                            .buttonStyle(.glass)
+                            .font(.footnote)
+                            .disabled(!enabled)
+                        Menu {
+                            if item.canEdit {
+                                Button("编辑", systemImage: "pencil") {
+                                    perform(item) { onEdit(try await store.withdrawServerQueue(item.id, of: ref, edit: true)) }
+                                }
+                            }
+                            Button("移除", systemImage: "xmark", role: .destructive) {
+                                perform(item) { _ = try await store.withdrawServerQueue(item.id, of: ref, edit: false) }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .frame(width: 28, height: 28)
+                                .contentShape(.rect)
+                        }
+                        .accessibilityLabel("更多")
+                        .disabled(!enabled)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .glassEffect(.regular, in: .rect(cornerRadius: 22))
+        .failureAlert($failure)
+    }
+
+    private var enabled: Bool { canAct && queue.isCurrent && busy == nil }
+
+    private func promote(_ item: ServerQueue.Item) {
+        perform(item) { onResult(try await store.promoteServerQueue(item.id, of: ref, interrupt: interrupt)) }
+    }
+
+    private func perform(_ item: ServerQueue.Item, _ action: @escaping () async throws -> Void) {
+        guard enabled else { return }
+        busy = item.id
+        Task {
+            defer { busy = nil }
+            do { try await action() } catch { failure = failureText(error) }
+        }
+    }
+}
+
 // MARK: - Model choices
 
-/// A provider's models, starred ones first, with a star toggle for the current one. Stars stay on
-/// this phone (`LaunchPreferences`), so they work on every host and in read-only mode.
-struct ModelChoices: View {
-    let provider: ProviderInfo
+/// The current model stays visible even if the host no longer lists it.
+struct ModelPicker: View {
+    let providerId: String
+    let provider: ProviderInfo?
     let selected: String?
     @Binding var preferences: LaunchPreferences
     let pick: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
 
     var body: some View {
-        let arranged = preferences.arrange(provider.models, of: provider.id)
-        if arranged.favorites.isEmpty {
-            options(provider.models)
-        } else {
-            Section("收藏") { options(arranged.favorites) }
-            Section("全部模型") { options(arranged.others) }
+        let models = provider?.models ?? []
+        let current = models.first { $0.id == selected }
+        let choices = models.filter {
+            $0.id != selected && ModelReference.matches(query, id: $0.id, label: $0.label, aliases: $0.aliases ?? [])
         }
-        if let selected, provider.models.contains(where: { $0.id == selected }) {
-            let starred = preferences.isFavorite(selected, of: provider.id)
-            Section {
-                Button(starred ? "取消收藏当前模型" : "收藏当前模型", systemImage: starred ? "star.slash" : "star") {
-                    // Re-read first: another screen may have changed them since this one loaded.
-                    var fresh = LaunchPreferences.load()
-                    fresh.toggleFavorite(selected, of: provider.id)
-                    fresh.save()
-                    preferences = fresh
-                    Haptics.play(.light)
+        let arranged = preferences.arrange(choices, of: providerId)
+        NavigationStack {
+            List {
+                if let selected {
+                    Section("当前模型") {
+                        modelRow(id: selected, label: current?.label ?? selected, aliases: current?.aliases ?? [], current: true)
+                        if current != nil { favoriteButton(selected) }
+                    }
                 }
+                if !arranged.favorites.isEmpty {
+                    Section("收藏") { options(arranged.favorites) }
+                }
+                if !arranged.others.isEmpty {
+                    Section("可选模型") { options(arranged.others) }
+                } else if arranged.favorites.isEmpty, !query.isEmpty {
+                    Text("没有匹配的模型").foregroundStyle(.secondary)
+                }
+            }
+            .searchable(text: $query, prompt: "搜索模型或线路")
+            .navigationTitle("模型")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button(role: .close) { dismiss() } }
             }
         }
     }
 
     private func options(_ models: [ModelInfo]) -> some View {
         ForEach(models) { option in
-            ChoiceButton(title: option.label, selected: option.id == selected) { pick(option.id) }
+            Button {
+                pick(option.id)
+                dismiss()
+            } label: {
+                modelRow(id: option.id, label: option.label, aliases: option.aliases ?? [])
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func modelRow(id: String, label: String, aliases: [String], current: Bool = false) -> some View {
+        let mark = ModelReference.mark(provider: providerId, baseProvider: provider?.baseProvider, model: id, aliases: aliases)
+        return HStack(alignment: .top, spacing: 10) {
+            if ProviderArt.art(for: mark) != nil {
+                ProviderMark(provider: mark, size: 16)
+            } else {
+                Image(systemName: "cpu").foregroundStyle(.secondary).accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(label).fixedSize(horizontal: false, vertical: true)
+                if id != label {
+                    Text(id).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+            if current { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+        }
+        .contentShape(.rect)
+        .accessibilityAddTraits(current ? .isSelected : [])
+    }
+
+    private func favoriteButton(_ id: String) -> some View {
+        let starred = preferences.isFavorite(id, of: providerId)
+        return Button(starred ? "取消收藏当前模型" : "收藏当前模型", systemImage: starred ? "star.slash" : "star") {
+            var fresh = LaunchPreferences.load()
+            fresh.toggleFavorite(id, of: providerId)
+            fresh.save()
+            preferences = fresh
+            Haptics.play(.light)
         }
     }
 }

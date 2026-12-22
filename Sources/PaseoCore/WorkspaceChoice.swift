@@ -7,6 +7,8 @@ import Foundation
 /// Where a new conversation starts, besides the project directory (`nil` in `LaunchRequest`).
 /// At most one of: an existing workspace, an existing worktree, or a new worktree.
 public enum WorkspaceChoice: Codable, Hashable, Sendable {
+    /// A daemon-managed directory with no project.
+    case standalone
     /// Another agent in a live workspace of the same project.
     case workspace(id: String)
     /// A new workspace on a Paseo worktree that already exists.
@@ -19,6 +21,8 @@ public enum WorkspaceChoice: Codable, Hashable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: Key.self)
         switch self {
+        case .standalone:
+            try c.encode("standalone", forKey: .kind)
         case .workspace(let id):
             try c.encode("workspace", forKey: .kind)
             try c.encode(id, forKey: .workspaceId)
@@ -35,6 +39,7 @@ public enum WorkspaceChoice: Codable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Key.self)
         switch try c.decode(String.self, forKey: .kind) {
+        case "standalone": self = .standalone
         case "workspace": self = .workspace(id: try c.decode(String.self, forKey: .workspaceId))
         case "existingWorktree": self = .existingWorktree(path: try c.decode(String.self, forKey: .path))
         case "newWorktree":

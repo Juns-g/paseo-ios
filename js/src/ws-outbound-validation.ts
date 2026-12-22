@@ -1,7 +1,9 @@
-// Replaces the SDK's 10 MB zod-aot validator with the same official runtime Zod
-// schema (as the monocode prototype does). Validation is not weakened.
+// Use the pinned protocol's runtime Zod schemas and the same unknown-variant
+// handling as its AOT validator. The build adds the source revision's provider
+// metadata field to the schema, so it survives both normal and compact snapshots.
 import { WSOutboundMessageSchema } from "@getpaseo/protocol/messages";
+import { safeParseSkippingUnknownVariants } from "@getpaseo/protocol/validation/unknown-variants";
 
 export function validateWSOutboundMessage(value: unknown) {
-  return WSOutboundMessageSchema.safeParse(value);
+  return safeParseSkippingUnknownVariants(WSOutboundMessageSchema, value);
 }

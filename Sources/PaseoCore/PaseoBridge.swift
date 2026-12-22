@@ -35,7 +35,9 @@ public final class PaseoBridge: @unchecked Sendable {
         runtime.onReply = { [weak self] id, error, json in
             guard let continuation = self?.pending.removeValue(forKey: id) else { return }
             if let error {
-                continuation.resume(throwing: BridgeError.remote(error))
+                let prefix = "[auth] "
+                continuation.resume(throwing: error.hasPrefix(prefix)
+                    ? BridgeError.authentication(String(error.dropFirst(prefix.count))) : BridgeError.remote(error))
             } else {
                 continuation.resume(returning: Data(json.utf8))
             }
@@ -92,8 +94,8 @@ public final class PaseoBridge: @unchecked Sendable {
 
     /// Connects one route (`slot`) without making it the active connection; routes race this way.
     /// Returns its daemon's info and connect time.
-    public func attempt(slot: String, target: String, clientId: String, appVersion: String, reconnect: Bool = true) async throws -> ServerInfo {
-        try await request("attempt", AttemptArgs(slot: slot, target: target, clientId: clientId, appVersion: appVersion, reconnect: reconnect))
+    public func attempt(slot: String, target: String, clientId: String, appVersion: String, reconnect: Bool = true, serverId: String? = nil) async throws -> ServerInfo {
+        try await request("attempt", AttemptArgs(slot: slot, target: target, clientId: clientId, appVersion: appVersion, reconnect: reconnect, serverId: serverId))
     }
 
     /// Makes a connected attempt the active connection and drops every other attempt.
@@ -111,8 +113,8 @@ public final class PaseoBridge: @unchecked Sendable {
     }
 
     /// Connects once to learn which daemon `target` reaches, then closes.
-    public func probe(target: String, clientId: String, appVersion: String) async throws -> ServerInfo {
-        try await request("probe", ConnectArgs(target: target, clientId: clientId, appVersion: appVersion, reconnect: false))
+    public func probe(target: String, clientId: String, appVersion: String, serverId: String? = nil) async throws -> ServerInfo {
+        try await request("probe", ConnectArgs(target: target, clientId: clientId, appVersion: appVersion, reconnect: false, serverId: serverId))
     }
 
     public func disconnect() async throws {
@@ -163,9 +165,43 @@ public final class PaseoBridge: @unchecked Sendable {
 
     /// `steer` adds the message to a running turn instead of interrupting it. The daemon keeps one
     /// receipt per `messageId`, so sending the same message again never duplicates it.
-    public func sendMessage(agentId: String, text: String, steer: Bool, messageId: String, images: [OutgoingImage] = []) async throws {
-        try await perform("sendMessage", SendArgs(agentId: agentId, text: text, steer: steer, messageId: messageId,
-                                                  images: images.isEmpty ? nil : images))
+    @discardableResult
+    public func sendMessage(agentId: String, text: String, behavior: SendBehavior, messageId: String,
+                            images: [OutgoingImage] = [], attachments: [String] = [],
+                            legacyAutoSend: Bool = false) async throws -> MessageAdmission {
+        try await request("sendMessage", SendArgs(agentId: agentId, text: text, behavior: behavior.rawValue,
+                          messageId: messageId, images: images.isEmpty ? nil : images,
+                          attachments: attachments.isEmpty ? nil : attachments, legacyAutoSend: legacyAutoSend))
+    }
+
+    func watchProviderChildren(_ parentId: String) async throws {
+        try await perform("watchProviderChildren", ["parentId": parentId])
+    }
+
+    func unwatchProviderChildren(_ parentId: String) async throws {
+        try await perform("unwatchProviderChildren", ["parentId": parentId])
+    }
+
+    func providerChildTimeline(parentId: String, childId: String, direction: String, cursor: String?) async throws -> ProviderChildPage {
+        var args = ["parentId": parentId, "childId": childId, "direction": direction]
+        args["cursor"] = cursor
+        return try await request("providerChildTimeline", args)
+    }
+
+    func watchQueue(_ agentId: String) async throws {
+        try await perform("watchQueue", ["agentId": agentId])
+    }
+
+    func unwatchQueue(_ agentId: String) async throws {
+        try await perform("unwatchQueue", ["agentId": agentId])
+    }
+
+    func withdrawQueue(agentId: String, messageId: String, edit: Bool) async throws -> QueuedDraft {
+        try await request("withdrawQueue", WithdrawArgs(agentId: agentId, messageId: messageId, edit: edit))
+    }
+
+    func promoteQueue(agentId: String, messageId: String, behavior: SendBehavior) async throws -> MessageAdmission {
+        try await request("promoteQueue", ["agentId": agentId, "messageId": messageId, "behavior": behavior.rawValue])
     }
 
     public func archiveAgent(_ agentId: String) async throws {
@@ -359,12 +395,21 @@ public final class PaseoBridge: @unchecked Sendable {
     private struct PingReply: Decodable { var rttMs: Int }
     private struct ProvidersReply: Decodable { var providers: [ProviderInfo] }
     private struct CreatedReply: Decodable { var agentId: String }
-    private struct ConnectArgs: Encodable { var target: String; var clientId: String; var appVersion: String; var reconnect: Bool }
+    private struct ConnectArgs: Encodable { var target: String; var clientId: String; var appVersion: String; var reconnect: Bool; var serverId: String? = nil }
     private struct ImageArgs: Encodable { var cwd: String; var path: String; var maxBytes: Int }
     private struct ImageReply: Decodable { var mime: String; var size: Int; var base64: String }
     private struct SizeReply: Decodable { var size: Int? }
-    private struct AttemptArgs: Encodable { var slot: String; var target: String; var clientId: String; var appVersion: String; var reconnect: Bool }
-    private struct SendArgs: Encodable { var agentId: String; var text: String; var steer: Bool; var messageId: String; var images: [OutgoingImage]? }
+    private struct AttemptArgs: Encodable { var slot: String; var target: String; var clientId: String; var appVersion: String; var reconnect: Bool; var serverId: String? }
+    private struct SendArgs: Encodable {
+        var agentId: String
+        var text: String
+        var behavior: String
+        var messageId: String
+        var images: [OutgoingImage]?
+        var attachments: [String]?
+        var legacyAutoSend: Bool
+    }
+    private struct WithdrawArgs: Encodable { var agentId: String; var messageId: String; var edit: Bool }
     private struct WorkspacesReply: Decodable { var workspaces: [WorkspaceOption] }
     private struct RespondArgs: Encodable {
         var agentId: String

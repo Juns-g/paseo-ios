@@ -1,8 +1,10 @@
 // Swift ↔ Paseo SDK facade. Swift calls `__paseo.call(id, method, argsJson)` and gets
 // a JSON reply via `__native.reply`; already-shaped, coalesced events arrive via `__native.post`.
 // Swift never sees raw protocol frames.
+import { DeviceAuth } from "./device-auth";
 import { native } from "./polyfills";
-import { DaemonClient, supportsUsageReports } from "@getpaseo/client/internal/daemon-client";
+import { DaemonClient, DaemonHelloRejectedError, supportsUsageReports } from "@getpaseo/client/internal/daemon-client";
+import { isRelayClientWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
 import { parseHostTarget } from "@getpaseo/protocol/host-target";
 import { deriveAgentStateBucket } from "@getpaseo/protocol/agent-state-bucket";
 import { getParentAddressFromLabels, PARENT_SERVER_ID_LABEL } from "@getpaseo/protocol/agent-labels";
@@ -30,6 +32,9 @@ const CAPABILITIES = {
   [CLIENT_CAPS.ownedSubscriptions]: true,
   [CLIENT_CAPS.explicitEventSubscriptions]: true,
   [CLIENT_CAPS.allProviders]: true,
+  [CLIENT_CAPS.projectlessWorkspaces]: true,
+  [CLIENT_CAPS.providerSubagents]: true,
+  [CLIENT_CAPS.projectedSubagentTimeline]: true,
   [CLIENT_CAPS.selectiveAgentTimeline]: true,
   [CLIENT_CAPS.reasoningMergeEnum]: true,
   [CLIENT_CAPS.timelineNotifications]: true,
@@ -73,6 +78,8 @@ function summarize({ agent, project }: Entry) {
   const pending: any[] = agent.pendingPermissions ?? [];
   rememberPermissions(agent.id, pending);
   const labels: Record<string, string> = agent.labels ?? {};
+  const standalone = project === null && agent.workspaceId && client &&
+    serverFeatures(client).projectlessWorkspaces === true;
   return {
     id: agent.id,
     // The agent's own title (usually its first prompt); the Paseo title is the workspace name.
@@ -80,9 +87,9 @@ function summarize({ agent, project }: Entry) {
     provider: agent.provider,
     model: agent.model ?? null,
     cwd: agent.cwd,
-    projectKey: project?.projectKey ?? agent.cwd,
-    projectName: project?.projectName ?? agent.cwd.split("/").pop() ?? agent.cwd,
-    workspaceName: project?.workspaceName ?? null,
+    projectKey: standalone ? "paseo:standalone" : project?.projectKey ?? agent.cwd,
+    projectName: standalone ? "独立工作区" : project?.projectName ?? agent.cwd.split("/").pop() ?? agent.cwd,
+    workspaceName: project?.workspaceName ?? workspaceNames.get(agent.workspaceId) ?? null,
     status,
     bucket: deriveAgentStateBucket({
       status,
@@ -232,14 +239,16 @@ function rememberWorkspace(agentId: string, workspaceId: string | null) {
  * A workspace title changed (a rename anywhere, or the title the daemon generates). Agent updates
  * carry it only when the agent itself changes, so patch the remembered placements and tell Swift.
  */
+const workspaceNames = new Map<string, string>();
+
 function applyWorkspaceName(workspaceId: string, name: unknown) {
-  if (typeof name !== "string" || !name.trim()) return;
+  if (typeof name !== "string" || !name.trim() || workspaceNames.get(workspaceId) === name) return;
+  workspaceNames.set(workspaceId, name);
   let changed = false;
   for (const [agentId, id] of agentWorkspaces) {
     if (id !== workspaceId) continue;
     const project = projects.get(agentId);
-    if (!project || project.workspaceName === name) continue;
-    projects.set(agentId, { ...project, workspaceName: name });
+    if (project) projects.set(agentId, { ...project, workspaceName: name });
     changed = true;
   }
   if (changed) emit({ type: "workspaceName", workspaceId, name });
@@ -375,7 +384,7 @@ function requireClient(): DaemonClient {
   return client;
 }
 
-type ClientOptions = { target: string; clientId: string; appVersion?: string; reconnect?: boolean };
+type ClientOptions = { target: string; clientId: string; appVersion?: string; reconnect?: boolean; serverId?: string };
 
 /**
  * The HTTP origin of a direct route (`ws://h:p/ws` → `http://h:p`), where the daemon serves
@@ -390,13 +399,23 @@ function httpOrigin(wsUrl: string): string | null {
 
 /** Candidate slot / active client → its direct HTTP origin, for file downloads. */
 const origins = new WeakMap<DaemonClient, string | null>();
+const auth = new WeakMap<DaemonClient, DeviceAuth>();
 
-function makeClient({ target, clientId, appVersion, reconnect }: ClientOptions) {
+function makeClient({ target, clientId, appVersion, reconnect, serverId }: ClientOptions) {
   const host = parseHostTarget(target);
   if (host.kind !== "socket" || host.socketPath) throw new Error("仅支持 host:port、ws(s):// 或配对链接");
   const offer = host.offer;
+  if (!offer && isRelayClientWebSocketUrl(host.url)) throw new Error("请使用安全中继配对链接");
   const origin = offer ? null : httpOrigin(host.url);
+  if (serverId && offer && serverId !== offer.serverId) throw new Error("配对链接属于另一台守护进程");
+  const deviceAuth = new DeviceAuth(
+    offer ? `relay:${offer.serverId}` : origin ?? host.url,
+    serverId ?? offer?.serverId, offer?.daemonPublicKeyB64, host.invite ?? offer?.invite,
+  );
+  const modeScope = offer ? `relay-security:${offer.serverId}` : null;
+  const protectedRelay = modeScope && native.devicePin(modeScope, "") === '"protected"';
   const next = new DaemonClient({
+    deviceAuth,
     url: host.url,
     clientId,
     clientType: "mobile",
@@ -407,7 +426,10 @@ function makeClient({ target, clientId, appVersion, reconnect }: ClientOptions) 
           e2ee: {
             enabled: true,
             daemonPublicKeyB64: offer.daemonPublicKeyB64,
-            ...(offer.minimumSecurityMode ? { minimumMode: offer.minimumSecurityMode } : {}),
+            ...(protectedRelay || offer.minimumSecurityMode ? { minimumMode: "protected" } : {}),
+            onSecurityMode: (mode: string) => {
+              if (modeScope && mode === "protected") native.devicePin(modeScope, '"protected"');
+            },
           },
         }
       : {}),
@@ -418,6 +440,7 @@ function makeClient({ target, clientId, appVersion, reconnect }: ClientOptions) 
     logger: silentLogger,
   } as any);
   origins.set(next as DaemonClient, origin);
+  auth.set(next, deviceAuth);
   return { client: next as DaemonClient, transport: offer ? "relay" : "direct" };
 }
 
@@ -439,9 +462,15 @@ function describe(next: DaemonClient, transport: string, connectMs: number | nul
     version: info?.version ?? null,
     transport,
     sdkVersion: __SDK_VERSION__,
+    endpoint: origins.get(next) ?? null,
+    deviceAuthenticated: auth.get(next)?.authenticated === true,
     canPin: features.workspacePinning === true,
     canMarkUnread: features.workspaceMarkUnread === true,
     canWorkspaces: canChooseWorkspace(features),
+    canStandalone: features.projectlessWorkspaces === true,
+    hasServerQueue: features.agentMessageQueue === true,
+    canEnqueue: features.agentMessageQueue === true && features.nonAgentMessageQueue === true,
+    canProviderChildren: features.providerSubagents === true,
     connectMs,
   };
 }
@@ -513,6 +542,7 @@ async function adopt({ slot }: { slot: string }) {
   client = next;
   stopStatus = next.subscribeConnectionStatus((state: any) => {
     if (client !== next) return;
+    if (state.status === "connected") emit({ type: "serverInfo", info: describe(next, chosen.transport, null) });
     emit({ type: "connection", status: state.status, error: next.lastError ?? null });
   });
   return describe(next, chosen.transport, null);
@@ -522,7 +552,7 @@ async function adopt({ slot }: { slot: string }) {
 async function probe(options: ClientOptions) {
   const slot = `probe:${crypto.randomUUID()}`;
   try {
-    return await attempt({ ...options, reconnect: false, slot });
+    return await attempt({ ...options, clientId: `${options.clientId}:${slot}`, reconnect: false, slot });
   } finally {
     dropAttempt({ slot });
   }
@@ -541,7 +571,12 @@ async function disconnect() {
   stopStatus?.();
   stopStatus = null;
   // Release daemon-side subscriptions while the socket is still up; close() rejects in-flight RPCs.
+  for (const stop of serverQueues.values()) stop();
+  serverQueues.clear();
   const releases = [...timelines.values()].map(closeTimelineState);
+  if (providerFeed) releases.push(providerFeed.release());
+  providerFeed = null;
+  providerParents.clear();
   for (const terminalId of [...terminals.keys()]) releases.push(releaseTerminal(terminalId));
   if (directory) releases.push(directory.release());
   if (workspaceDirectory) releases.push(workspaceDirectory.release());
@@ -554,8 +589,12 @@ async function disconnect() {
   await Promise.race([Promise.allSettled(releases), new Promise((done) => setTimeout(done, 1500))]);
   projects.clear();
   agentWorkspaces.clear();
+  workspaceNames.clear();
+  if (directoryTimer !== null) clearTimeout(directoryTimer);
+  directoryTimer = null;
   pendingAgents.clear();
   removedAgents.clear();
+  listing = null;
   await current.close();
   return {};
 }
@@ -565,6 +604,10 @@ async function listAgents() {
   void directory?.release().catch(() => {});
   const query = { sort: [{ key: "updated_at", direction: "desc" }], page: { limit: DIRECTORY_PAGE } } as const;
   const first: any = await c.fetchAgents({ ...query, subscribe: {} } as any);
+  if (client !== c) {
+    await first.subscription.release();
+    throw new Error("线路已切换");
+  }
   directory = first.subscription;
   let initial = true;
   directory.subscribe({
@@ -581,7 +624,7 @@ async function listAgents() {
       const id = p.kind === "upsert" ? p.agent.id : p.agentId;
       liveUpdated.add(id);
       if (p.kind === "upsert") {
-        if (p.project) projects.set(id, p.project);
+        if (p.project != null || (p.project === null && serverFeatures(c).projectlessWorkspaces)) projects.set(id, p.project);
         removedAgents.delete(id);
         const agent = summarize({ agent: p.agent, project: projects.get(id) });
         pendingAgents.set(id, agent);
@@ -625,6 +668,7 @@ async function publishDirectory(c: DaemonClient, query: object, first: any) {
   let page = first;
   for (let n = 1; n < DIRECTORY_MAX_PAGES && page.pageInfo?.hasMore && page.pageInfo.nextCursor; n++) {
     page = await c.fetchAgents({ ...query, page: { limit: DIRECTORY_PAGE, cursor: page.pageInfo.nextCursor } } as any);
+    if (client !== c || listing !== mine) return count;
     count += page.entries.length;
     emit({ type: "agents", reset: false, upserts: shape(page.entries), removals: [] });
   }
@@ -654,6 +698,10 @@ async function listPins() {
   void workspaceDirectory?.release().catch(() => {});
   const query = { page: { limit: DIRECTORY_PAGE } };
   const first: any = await c.fetchWorkspaces({ ...query, subscribe: {} } as any);
+  if (client !== c) {
+    await first.subscription.release();
+    throw new Error("线路已切换");
+  }
   workspaceDirectory = first.subscription;
   const live = new Set<string>();
   const setPin = (id: string, pinnedAt: number | null) => {
@@ -695,6 +743,7 @@ async function listPins() {
     const take = (entries: any[]) => {
       const fresh: Record<string, number> = {};
       for (const w of entries) {
+        if (w.projectId === null && !live.has(w.id)) applyWorkspaceName(w.id, w.name);
         if (!w.pinnedAt) continue;
         rememberPinProject(w);
         const at = stamp(w.pinnedAt) ?? 0;
@@ -710,6 +759,7 @@ async function listPins() {
     let page = first;
     for (let n = 1; n < DIRECTORY_MAX_PAGES && page.pageInfo?.hasMore && page.pageInfo.nextCursor; n++) {
       page = await c.fetchWorkspaces({ ...query, page: { limit: DIRECTORY_PAGE, cursor: page.pageInfo.nextCursor } } as any);
+      if (client !== c) return;
       take(page.entries);
     }
     // Live updates seen while paging are newer than the pages.
@@ -952,19 +1002,214 @@ async function closeTimeline({ agentId }: { agentId: string }) {
 
 // ---------------------------------------------------------------- actions
 
-async function sendMessage({ agentId, text, steer, messageId, images }: {
+type FollowUpBehavior = "steer" | "interrupt" | "queue";
+
+async function sendMessage({ agentId, text, behavior, messageId, images, attachments, legacyAutoSend }: {
   agentId: string;
   text: string;
-  steer?: boolean;
-  messageId?: string;
+  behavior: FollowUpBehavior;
+  messageId: string;
   images?: Array<{ data: string; mimeType: string }>;
+  attachments?: string[];
+  legacyAutoSend?: boolean;
 }) {
-  const result = await requireClient().sendAgentMessage(agentId, text, {
-    messageId: messageId || crypto.randomUUID(),
-    activeTurnBehavior: steer ? "steer" : "interrupt",
+  const c = requireClient();
+  if (legacyAutoSend && serverFeatures(c).agentMessageQueue === true) {
+    throw new Error("主机已启用服务端队列，请检查这条本机消息后手动发送。");
+  }
+  return c.sendAgentMessage(agentId, text, {
+    messageId,
+    activeTurnBehavior: behavior,
     ...(images?.length ? { images } : {}),
-  } as any);
-  return { queued: result?.deliveryStatus === "queued" };
+    ...(attachments?.length ? { attachments: attachments.map(item => JSON.parse(item)) } : {}),
+  });
+}
+
+// Use the SDK's server-owned collection, which resubscribes and replaces stale state on reconnect.
+const serverQueues = new Map<string, () => void>();
+
+async function watchQueue({ agentId }: { agentId: string }) {
+  const c = requireClient();
+  if (!serverFeatures(c).agentMessageQueue) return {};
+  unwatchQueue({ agentId });
+  const store = c.agentQueue(agentId);
+  const publish = () => {
+    if (client !== c) return;
+    const { status, data, error } = store.getSnapshot();
+    emit({
+      type: "serverQueue",
+      agentId,
+      queue: {
+        status,
+        error: error?.message,
+        held: data?.meta.held === true,
+        items: (data?.items ?? []).map(item => ({
+          id: item.id,
+          text: item.text,
+          dispatching: item.state === "dispatching",
+          attachmentCount: item.attachments?.length ?? 0,
+          sender: item.sender.kind === "user" ? null :
+            item.sender.kind === "change_request_update" ? "变更请求更新" :
+              item.sender.title || item.sender.agentId,
+          providerSwitch: item.providerSwitch?.provider,
+        })),
+      },
+    });
+  };
+  serverQueues.set(agentId, store.subscribe(publish));
+  publish();
+  return {};
+}
+
+function unwatchQueue({ agentId }: { agentId: string }) {
+  serverQueues.get(agentId)?.();
+  serverQueues.delete(agentId);
+  return {};
+}
+
+async function withdrawQueue({ agentId, messageId, edit }: { agentId: string; messageId: string; edit: boolean }) {
+  const c = requireClient();
+  if (edit) {
+    const item = c.agentQueue(agentId).getSnapshot().data?.byId.get(messageId);
+    if (!item || item.sender.kind !== "user" || item.providerSwitch) {
+      throw new Error("无法编辑这条排队消息");
+    }
+  }
+  const reply = await c.withdrawAgentQueueItem(agentId, messageId);
+  if (!reply.withdrawn) throw new Error("该消息已离开队列或正在发送");
+  return {
+    text: reply.item.text,
+    attachments: (reply.item.attachments ?? []).map(item => JSON.stringify(item)),
+  };
+}
+
+async function promoteQueue({ agentId, messageId, behavior }: { agentId: string; messageId: string; behavior: "steer" | "interrupt" }) {
+  const reply = await requireClient().promoteAgentQueueItem(agentId, messageId, behavior);
+  if (!reply.promoted) throw new Error("该消息已离开队列或正在发送");
+  return {
+    // Older queue hosts acknowledge promotion before dispatch.
+    deliveryStatus: !reply.dispatchedIds?.includes(messageId) ? "queued" : undefined,
+  };
+}
+
+// ---------------------------------------------------------------- provider-native children (read only)
+// The keys remain (parent id, provider child id) on this client's host, separate from agent IDs.
+// Event topic and resnapshot follow packages/app/src/contexts/session-context.tsx (Apache-2.0).
+
+type ProviderChild = Awaited<ReturnType<DaemonClient["listProviderSubagents"]>>["subagents"][number];
+type ProviderParent = {
+  children: Map<string, ProviderChild>;
+  loading: boolean;
+  error?: string;
+  updates: Map<string, ProviderChild | null>;
+};
+
+const providerParents = new Map<string, ProviderParent>();
+let providerFeed: ReturnType<DaemonClient["observeEvents"]> | null = null;
+
+function publishProviderChildren(parentId: string, parent: ProviderParent) {
+  emit({ type: "providerChildren", parentId, children: [...parent.children.values()], loading: parent.loading, error: parent.error });
+}
+
+async function refreshProviderChildren(c: DaemonClient, parentId: string, parent: ProviderParent) {
+  parent.loading = true;
+  parent.error = undefined;
+  const updates = new Map<string, ProviderChild | null>();
+  parent.updates = updates;
+  publishProviderChildren(parentId, parent);
+  const current = () => client === c && providerParents.get(parentId) === parent && parent.updates === updates;
+  try {
+    const response = await c.listProviderSubagents(parentId);
+    if (!current()) return;
+    if (response.parentAgentId !== parentId) throw new Error("子任务列表归属不一致");
+    parent.children = new Map(response.subagents.filter(child => child.parentAgentId === parentId).map(child => [child.id, child]));
+    for (const [id, child] of updates) {
+      if (child) parent.children.set(id, child);
+      else parent.children.delete(id);
+    }
+    emit({ type: "providerChildChanged", parentId });
+  } catch (error) {
+    if (current()) parent.error = safeMessage(error);
+  } finally {
+    if (current()) {
+      parent.loading = false;
+      updates.clear();
+      publishProviderChildren(parentId, parent);
+    }
+  }
+}
+
+async function watchProviderChildren({ parentId }: { parentId: string }) {
+  const c = requireClient();
+  if (!serverFeatures(c).providerSubagents) return {};
+  const parent = providerParents.get(parentId) ?? { children: new Map(), updates: new Map(), loading: true };
+  providerParents.set(parentId, parent);
+  if (!providerFeed) {
+    const feed = c.observeEvents(["agent.provider_subagents.update"]);
+    providerFeed = feed;
+    feed.subscribe({
+      snapshot: () => {
+        if (client !== c || providerFeed !== feed) return;
+        for (const [id, entry] of providerParents) void refreshProviderChildren(c, id, entry);
+      },
+      update: (message) => {
+        if (client !== c || providerFeed !== feed || message.type !== "agent.provider_subagents.update") return;
+        const update = message.payload;
+        const parentId = update.kind === "upsert" ? update.subagent.parentAgentId : update.parentAgentId;
+        const entry = providerParents.get(parentId);
+        if (!entry) return;
+        const id = update.kind === "upsert" ? update.subagent.id : update.subagentId;
+        if (update.kind !== "timeline") {
+          const child = update.kind === "upsert" ? update.subagent : null;
+          if (entry.loading) entry.updates.set(id, child);
+          if (child) entry.children.set(id, child);
+          else entry.children.delete(id);
+          publishProviderChildren(parentId, entry);
+        }
+        emit({ type: "providerChildChanged", parentId, childId: id });
+      },
+    });
+    // The SDK may serve a legacy event feed locally. A list remains available if setup fails.
+    void feed.ready.catch(() => {
+      if (client === c && providerFeed === feed) void refreshProviderChildren(c, parentId, parent);
+    });
+  } else {
+    void refreshProviderChildren(c, parentId, parent);
+  }
+  return {};
+}
+
+async function unwatchProviderChildren({ parentId }: { parentId: string }) {
+  providerParents.delete(parentId);
+  if (providerParents.size === 0 && providerFeed) {
+    const feed = providerFeed;
+    providerFeed = null;
+    await feed.release();
+  }
+  return {};
+}
+
+async function providerChildTimeline({ parentId, childId, direction, cursor }: {
+  parentId: string;
+  childId: string;
+  direction: "tail" | "before" | "after";
+  cursor?: string;
+}) {
+  const page = await requireClient().fetchProviderSubagentTimeline(parentId, childId, {
+    direction,
+    ...(cursor ? { cursor: JSON.parse(cursor) } : {}),
+    limit: TIMELINE_PAGE,
+  });
+  if (page.parentAgentId !== parentId || page.subagentId !== childId) throw new Error("子任务记录归属不一致");
+  return {
+    epoch: page.epoch,
+    reset: page.reset || page.staleCursor || page.gap,
+    start: page.startCursor ? JSON.stringify(page.startCursor) : null,
+    end: page.endCursor ? JSON.stringify(page.endCursor) : null,
+    hasOlder: page.hasOlder,
+    hasNewer: page.hasNewer,
+    rows: shapeEntries(page.rows.map(row => ({ ...row, seqStart: row.seqStart ?? row.seq }))),
+  };
 }
 
 const done = async (work: Promise<unknown>) => {
@@ -1061,6 +1306,7 @@ async function providers({ cwd }: { cwd?: string }) {
     providers: (snapshot.entries ?? []).map((e: any) => ({
       id: e.provider,
       label: e.label ?? e.provider,
+      baseProvider: e.extends ?? null,
       status: e.status,
       enabled: e.enabled !== false,
       defaultModeId: e.defaultModeId ?? null,
@@ -1068,6 +1314,7 @@ async function providers({ cwd }: { cwd?: string }) {
       models: (e.models ?? []).map((m: any) => ({
         id: m.id,
         label: m.label,
+        aliases: m.aliases ?? null,
         isDefault: m.isDefault === true,
         defaultThinkingOptionId: m.defaultThinkingOptionId ?? null,
         thinkingOptions: (m.thinkingOptions ?? []).map((t: any) => ({ id: t.id, label: t.label })),
@@ -1140,6 +1387,7 @@ async function worktreeOptions({ cwd }: { cwd: string }) {
 }
 
 type WorkspaceChoice =
+  | { kind: "standalone" }
   | { kind: "workspace"; workspaceId: string }
   | { kind: "existingWorktree"; path: string }
   | { kind: "newWorktree"; branchName?: string; baseBranch?: string };
@@ -1167,8 +1415,8 @@ function worktreeSlug(key: string) {
  * send, so a retry of the same send never makes a second workspace, worktree or agent.
  */
 async function createConversation(args: {
-  projectId: string;
-  path: string;
+  projectId?: string;
+  path?: string;
   provider: string;
   model?: string;
   modeId?: string;
@@ -1181,17 +1429,22 @@ async function createConversation(args: {
   const c = requireClient();
   const key = args.idempotencyKey || crypto.randomUUID();
   const choice = args.workspace;
-  if (choice && !["workspace", "existingWorktree", "newWorktree"].includes(choice.kind)) {
+  const standalone = choice?.kind === "standalone";
+  const features = serverFeatures(c);
+  if (standalone ? (args.projectId != null || args.path != null) : (!args.projectId || !args.path)) {
+    throw new Error("工作区与项目选择不一致");
+  }
+  if (choice && !["standalone", "workspace", "existingWorktree", "newWorktree"].includes(choice.kind)) {
     throw new Error("不支持的工作区选择");
   }
-  if (choice && !canChooseWorkspace((c.getLastServerInfoMessage() as any)?.features)) {
+  if (choice && !(standalone ? features.projectlessWorkspaces === true : canChooseWorkspace(features))) {
     throw new Error("该主机暂不支持所选工作区");
   }
   const NO_REPLAY = "守护进程的确认不完整或与所选工作区不一致，请刷新列表确认，不要重试";
   const images = args.images?.length ? { images: args.images } : {};
-  const config = (cwd: string) => ({
+  const config = (cwd?: string) => ({
     provider: args.provider,
-    cwd,
+    ...(cwd === undefined ? {} : { cwd }),
     ...(args.model ? { model: args.model } : {}),
     ...(args.modeId ? { modeId: args.modeId } : {}),
     ...(args.thinkingOptionId ? { thinkingOptionId: args.thinkingOptionId } : {}),
@@ -1216,7 +1469,9 @@ async function createConversation(args: {
 
   let source: any;
   let cwd = args.path;
-  if (choice?.kind === "existingWorktree") {
+  if (standalone) {
+    source = { kind: "managed_directory" };
+  } else if (choice?.kind === "existingWorktree") {
     // The worktrees are listed for the project's root as the daemon knows it, never a path we were handed.
     const projects: any = await c.listProjects();
     const project = (projects?.projects ?? []).find((p: any) => p.projectId === args.projectId);
@@ -1260,12 +1515,22 @@ async function createConversation(args: {
     const ok =
       !!w?.id &&
       result.agent.workspaceId === w.id &&
-      (w.projectId == null || w.projectId === args.projectId) &&
+      (standalone
+        ? w.projectId === null && dir !== null && normalizePath(result.agent.cwd) === dir
+        : w.projectId == null || w.projectId === args.projectId) &&
       (choice.kind !== "newWorktree" ||
         (dir !== null && dir !== normalizePath(args.path) &&
           (w.projectRootPath == null || dir !== normalizePath(w.projectRootPath)))) &&
       (choice.kind !== "existingWorktree" || dir === normalizePath(cwd));
     if (!ok) throw new Error(NO_REPLAY);
+    if (standalone && client === c) {
+      applyWorkspaceName(w.id, w.name);
+      if (!agentWorkspaces.has(result.agent.id)) {
+        projects.set(result.agent.id, null);
+        pendingAgents.set(result.agent.id, summarize({ agent: result.agent, project: null }));
+        directoryTimer ??= setTimeout(flushDirectory, DIRECTORY_FLUSH_MS) as any;
+      }
+    }
   }
   return { agentId: result.agent.id };
 }
@@ -1573,6 +1838,13 @@ const methods: Record<string, (args: any) => Promise<unknown>> = {
   listArchived,
   pinnedAgents,
   sendMessage,
+  watchQueue,
+  unwatchQueue: async (args) => unwatchQueue(args),
+  withdrawQueue,
+  promoteQueue,
+  watchProviderChildren,
+  unwatchProviderChildren,
+  providerChildTimeline,
   cancelAgent,
   rewindAgent,
   respondToPermission,
@@ -1613,7 +1885,11 @@ const methods: Record<string, (args: any) => Promise<unknown>> = {
       })
       .then(
         (value) => native.reply(id, null, JSON.stringify(value ?? {})),
-        (error) => native.reply(id, error instanceof Error ? error.message : String(error), ""),
+        (error) => {
+          const message = error instanceof Error ? error.message : String(error);
+          const refusal = error instanceof DaemonHelloRejectedError && error.reason !== "incompatible_protocol";
+          native.reply(id, refusal ? `[auth] ${message}` : message, "");
+        },
       );
   },
 };

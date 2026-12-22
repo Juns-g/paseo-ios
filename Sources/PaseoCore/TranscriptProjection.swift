@@ -450,11 +450,64 @@ public final class TranscriptProjector {
     }
 }
 
+/// Parsing for presentation only. The id remains the exact key used by the catalog and RPCs.
+public struct ModelReference: Equatable, Sendable {
+    public let id: String
+    public let model: String
+    public let route: String?
+
+    public init(_ id: String) {
+        self.id = id
+        if let slash = id.firstIndex(of: "/"),
+           let colon = id[..<slash].lastIndex(of: ":"), colon != id.startIndex,
+           id.index(after: colon) < slash, id.index(after: slash) < id.endIndex {
+            route = String(id[id.index(after: colon)..<slash])
+            model = String(id[id.index(after: slash)...])
+        } else {
+            route = nil
+            model = id
+        }
+    }
+
+    public static func matches(_ query: String, id: String, label: String, aliases: [String] = []) -> Bool {
+        query.isEmpty || ([id, label] + aliases).contains { $0.localizedStandardContains(query) }
+    }
+
+    public static func mark(provider: String, baseProvider: String? = nil, model: String?, aliases: [String] = []) -> String {
+        func family(_ id: String) -> String? {
+            switch id.lowercased() {
+            case "claude", "claude-code", "claude_code", "anthropic": "claude"
+            case "codex", "openai", "openai-codex": "codex"
+            case "gemini", "google": "gemini"
+            case "open-code", "opencode": "opencode"
+            case "cursor-agent", "cursor": "cursor"
+            case "antigravity", "copilot", "devin", "fx", "grok", "hermes", "kiro", "minimax", "omp", "pi": id.lowercased()
+            default: nil
+            }
+        }
+        if let baseProvider, let mark = family(baseProvider) { return mark }
+        if let mark = family(provider) { return mark }
+        for candidate in [model].compactMap({ $0 }) + aliases {
+            let name = ModelReference(candidate).model.lowercased()
+            let tail = name.split(whereSeparator: { $0 == "/" || $0 == ":" }).last ?? ""
+            if tail.hasPrefix("claude-") { return "claude" }
+            if tail.hasPrefix("gpt-") || tail.hasPrefix("codex-") { return "codex" }
+            if tail.hasPrefix("gemini-") { return "gemini" }
+            if tail.hasPrefix("grok-") { return "grok" }
+            if tail.hasPrefix("minimax-") || tail.hasPrefix("minimax_") { return "minimax" }
+        }
+        return provider
+    }
+}
+
 /// Short model names for the turn line: "claude-opus-5-5" → "Opus 5.5", "gpt-6.1-sol" → "GPT-6.1 Sol".
 public enum ModelName {
     public static func display(_ id: String?) -> String? {
         guard var name = id?.trimmingCharacters(in: .whitespaces), !name.isEmpty else { return nil }
-        if let cut = name.lastIndex(where: { $0 == ":" || $0 == "/" }) { name = String(name[name.index(after: cut)...]) }
+        name = ModelReference(name).model
+        // A namespaced model is itself an identifier and keeps its slash components.
+        if name.contains("/") { return name }
+        if let cut = name.lastIndex(of: ":") { name = String(name[name.index(after: cut)...]) }
         var tokens = name.split(separator: "-").map(String.init)
         guard !tokens.isEmpty else { return nil }
         var prefix = ""

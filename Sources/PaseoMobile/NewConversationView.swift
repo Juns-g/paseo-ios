@@ -34,6 +34,7 @@ struct NewConversationView: View {
     @State private var thinkingID: String?
     /// The remembered choice and starred models, shared by every way of starting a chat.
     @State private var launch = LaunchPreferences.load()
+    @State private var showsModels = false
 
     @State private var prompt = ""
     @State private var isCreating = false
@@ -77,6 +78,14 @@ struct NewConversationView: View {
         }
         .interactiveDismissDisabled(isCreating)
         .failureAlert($failure)
+        .sheet(isPresented: $showsModels) {
+            if let provider {
+                ModelPicker(providerId: provider.id, provider: provider, selected: modelID, preferences: $launch) {
+                    profileID = nil
+                    choose(provider.id, $0, modeID)
+                }
+            }
+        }
         .onAppear {
             if hostID == nil { hostID = request.hostID ?? defaultHost }
         }
@@ -93,6 +102,7 @@ struct NewConversationView: View {
     private var session: HostSession? { hostID.flatMap { store.sessions[$0] } }
     private var connection: AppStore.Connection { session?.connection ?? .idle }
     private var hostName: String? { session?.host.name }
+    private var canStandalone: Bool { session?.server?.canStandalone == true }
 
     /// The default host if it's enabled and connected, else the first connected one.
     private var defaultHost: UUID? {
@@ -128,6 +138,7 @@ struct NewConversationView: View {
         projectID = nil
         profileID = nil
         providers = []
+        workspace = WorkspaceSelection()
         choose(nil)
         phase = .loading
     }
@@ -151,9 +162,9 @@ struct NewConversationView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composer(options)
         }
-        .task(id: "\(hostID?.uuidString ?? "")#\(projectID ?? "")#\(providersReload)") {
-            guard let project = options.projects.first(where: { $0.id == projectID }) else { return }
-            await loadProviders(for: project)
+        .task(id: "\(hostID?.uuidString ?? "")#\(projectID ?? "")#\(canStandalone)#\(providersReload)") {
+            let project = options.projects.first { $0.id == projectID }
+            if project != nil || canStandalone { await loadProviders(cwd: project?.path) }
         }
     }
 
@@ -170,21 +181,22 @@ struct NewConversationView: View {
             // With several Macs, choose where it runs first; the project list below is that host's.
             if store.enabledHosts.count > 1 { hostMenu }
             Menu {
-                Picker("项目", selection: Binding(get: { projectID ?? "" }, set: { projectID = $0 })) {
+                Picker("项目", selection: $projectID) {
+                    if canStandalone { Text("无项目").tag(nil as String?) }
                     ForEach(projects) { project in
-                        Text(project.name).tag(project.id)
+                        Text(project.name).tag(Optional(project.id))
                     }
                 }
             } label: {
                 HStack(spacing: 4) {
-                    Text(project?.name ?? "选择项目")
+                    Text(project?.name ?? (canStandalone ? "无项目" : "选择项目"))
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.caption2)
                 }
                 .font(.body.weight(.medium))
                 .foregroundStyle(.secondary)
             }
-            .accessibilityLabel("项目：\(project?.name ?? "未选择")")
+            .accessibilityLabel("项目：\(project?.name ?? (canStandalone ? "无项目" : "未选择"))")
             WorkspacePicker(hostID: hostID, project: project, selection: $workspace)
             if let project {
                 Text(PathDisplay.abbreviated(project.path))
@@ -301,13 +313,10 @@ struct NewConversationView: View {
                 Label("提供方：\(provider?.label ?? "未选择")", systemImage: "server.rack")
             }
             if let provider {
-                Menu {
-                    ModelChoices(provider: provider, selected: modelID, preferences: $launch) {
-                        profileID = nil
-                        choose(providerID, $0, modeID)
-                    }
+                Button {
+                    showsModels = true
                 } label: {
-                    Label("模型：\(model?.label ?? "未选择")", systemImage: "cpu")
+                    Label("模型：\(ModelName.display(modelID) ?? "未选择")", systemImage: "cpu")
                 }
                 if !provider.modes.isEmpty {
                     Menu {
@@ -338,12 +347,13 @@ struct NewConversationView: View {
     private var model: ModelInfo? { provider?.models.first { $0.id == modelID } }
 
     private var canCreate: Bool {
-        connection == .connected && !isCreating && projectID != nil && provider != nil && workspaceSendable
+        connection == .connected && store.allowsMutations && !isCreating && provider != nil && workspaceSendable
             && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// 当前目录 always sends; any other choice needs the host to support it (no silent fallback).
     private var workspaceSendable: Bool {
+        if projectID == nil { return canStandalone }
         guard workspace.mode != .directory else { return true }
         guard let hostID, store.canChooseWorkspace(on: hostID) else { return false }
         return workspace.isSendable
@@ -391,7 +401,7 @@ struct NewConversationView: View {
             let options = try await store.launchOptions(on: host)
             // The user may have switched hosts meanwhile; a late answer belongs to the old one.
             guard !Task.isCancelled, host == hostID else { return }
-            projectID = defaultProject(in: options.projects)?.id
+            projectID = request.projectKey == "paseo:standalone" && canStandalone ? nil : defaultProject(in: options.projects)?.id
             phase = .loaded(options)
         } catch {
             guard !Task.isCancelled, host == hostID else { return }
@@ -413,14 +423,14 @@ struct NewConversationView: View {
     }
 
     /// Providers can still be starting up; retry a few times until some are usable.
-    private func loadProviders(for project: ProjectInfo) async {
+    private func loadProviders(cwd: String?) async {
         providers = []
         providersError = nil
         providersLoading = true
         guard let host = hostID else { return }
         for attempt in 0...3 {
             do {
-                let loaded = try await store.providers(on: host, cwd: project.path)
+                let loaded = try await store.providers(on: host, cwd: cwd)
                 // Switched hosts (or projects) meanwhile: this answer is for the old choice.
                 guard !Task.isCancelled, host == hostID else { return }
                 providers = loaded
@@ -455,9 +465,8 @@ struct NewConversationView: View {
     // MARK: - Create
 
     private func create(_ options: LaunchOptions) async {
-        guard canCreate, let hostID,
-              let project = options.projects.first(where: { $0.id == projectID }),
-              let provider else { return }
+        guard canCreate, let hostID, let provider else { return }
+        let project = options.projects.first { $0.id == projectID }
         isCreating = true
         defer { isCreating = false }
         do {
@@ -468,7 +477,7 @@ struct NewConversationView: View {
                 modeId: modeID,
                 thinkingOptionId: thinkingID,
                 prompt: prompt.trimmingCharacters(in: .whitespacesAndNewlines),
-                workspace: workspace.choice
+                workspace: project == nil ? .standalone : workspace.choice
             )
             // The daemon's acknowledgement of this exact send didn't match: never reissue it.
             if sendIdentity.isBlocked(for: launchRequest) {

@@ -34,17 +34,21 @@ manifest also resolves `swift-png`, `h` and `swift-argument-parser`; they are no
 
 ### Bundled JavaScript (`Sources/PaseoCore/Resources/paseo-bridge.js`)
 
-`paseo-bridge.js` is built from `js/` by esbuild (minified, comments removed) and checked in. It contains:
+`paseo-bridge.js` is built from `js/` by esbuild (minified, legal comments retained) and checked in. It contains:
 
 | Package | Version | Licence |
 | --- | --- | --- |
-| `@getpaseo/client`, `@getpaseo/protocol`, `@getpaseo/relay` | 0.14.0-beta.2 | Apache-2.0: part of Paseo, covered by Paseo's root `LICENSE` (reproduced below); their `package.json` files carry no licence field |
+| `@getpaseo/client`, `@getpaseo/protocol`, `@getpaseo/relay` | 0.22.0 | Apache-2.0, Copyright (c) 2025-present Mohamed Boudra. See Paseo's `LICENSE` below |
 | `zod` | 4.6.7 | MIT |
 | `@noble/ciphers`, `@noble/curves`, `@noble/hashes` | 2.4.0 | MIT |
 | `base64-js` | 1.5.1 | MIT |
 | `tweetnacl` | 1.0.3 | Unlicense (public domain) |
 
-Their licence texts follow the Paseo licence below.
+Their licence texts follow the Paseo licence below. The build uses Paseo's runtime schemas and
+unknown-variant handling and adapts the device-auth transcript, handshake and connection parsing
+from `getpaseo/paseo` at `b24fc900` (Apache-2.0, Copyright (c) 2025-present Mohamed Boudra).
+These changes keep the signing key in native storage and carry the reference revision's provider
+inheritance metadata through the npm SDK.
 
 ## Monocode — MIT License
 

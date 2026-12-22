@@ -2,6 +2,10 @@
 // `__native` (see PaseoCore/JSRuntime.swift) before this bundle is evaluated.
 
 interface NativeHost {
+  devicePublicKey(): string;
+  signDeviceChallenge(transcript: Uint8Array): string;
+  devicePin(scope: string, update: string): string;
+  inviteDigest(invite: string): string;
   post(json: string): void;
   reply(id: number, error: string | null, json: string): void;
   log(level: string, message: string): void;

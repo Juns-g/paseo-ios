@@ -28,13 +28,14 @@ conversation.
 - **Sub-agents folded under their parent.** Children don't crowd the list. The parent shows how many it
   has and whether any are working or waiting, and you can move between parent and child.
 - **Sending while a turn runs:** steer the current turn, interrupt it, or queue messages that go out when
-  it ends.
+  it ends. Supported hosts synchronize their queue across clients.
 - **Approval and question cards** for permissions, plans and multi-question forms.
 - **The conversation list:** pinned workspaces, grouping (running / finished, by project, by status), sort,
   filters, search, swipe actions, context menus, and hiding on this device. Conversations can be
   archived, renamed and labelled.
 - **New conversations:** pick the host, project, agent profile, provider, model, mode and thinking level.
-  The last choice is remembered, and models can be starred.
+  The last choice is remembered, and models can be starred. On supported hosts, choose a standalone
+  managed workspace, the project directory, an existing workspace, or a new or existing worktree.
 - **iPad:** a sidebar plus detail split view, a centred readable column, form sheets and keyboard
   shortcuts. iPhone, Slide Over and narrow windows use the single-column layout.
 - **Offline cache:** the list and the last rows of each conversation show at once while the app reconnects.
@@ -66,14 +67,14 @@ conversation.
 
 ## Status and compatibility
 
-- **Client SDK:** `@getpaseo/client` 0.14.0-beta.2, bundled into the app.
-- **Daemons tested:** Paseo 0.14.0 and 0.13.2. Features newer daemons add are used only when the daemon
-  reports them, as the official app does.
+- **Bundled SDK:** `@getpaseo/client` and `@getpaseo/protocol` 0.22.0.
+- **Compatibility:** Paseo 0.22.0 contracts verified with isolated fixtures. Device authentication
+  uses a local Keychain identity. Standalone workspaces, server queues and read-only provider subagent
+  timelines use the host's advertised capabilities.
 - **Devices:** iOS / iPadOS 26 or later. Tested on an iPhone 17 Pro (iOS 27) and an iPad Pro 11-inch
   (iPadOS 27.2).
 - **Not done yet:**
-  - sending images or files;
-  - worktree isolation and a start branch for new conversations;
+  - attaching arbitrary files or adding images when starting a conversation;
   - archiving or detaching sub-agents from their parent;
   - removing labels (the daemon has no way to remove one);
   - SSH and Unix-socket host addresses;

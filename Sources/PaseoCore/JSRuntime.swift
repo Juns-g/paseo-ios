@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import JavaScriptCore
 import Security
@@ -18,6 +19,14 @@ final class JSRuntime: @unchecked Sendable {
     /// Called on `queue` with terminal stream bytes: terminal id, kind ("output", "restore", "exit"), bytes.
     var onTerminal: ((String, String, Data) -> Void)?
 
+    var deviceKey: () throws -> Curve25519.Signing.PrivateKey = {
+        try DeviceIdentity.key()
+    }
+    var devicePin: (String, String) -> String = { scope, update in
+        let key = AppIdentity.scoped("device-pin.") + scope
+        if !update.isEmpty { UserDefaults.standard.set(update, forKey: key) }
+        return UserDefaults.standard.string(forKey: key) ?? "null"
+    }
     private var context: JSContext?
     private var timers: [Int: DispatchWorkItem] = [:]
     private var sockets: WebSocketHost?
@@ -101,6 +110,28 @@ final class JSRuntime: @unchecked Sendable {
             guard let bytes = JSBytes(value) else { return "" }
             return String(decoding: UnsafeRawBufferPointer(start: bytes.pointer, count: bytes.count), as: UTF8.self)
         }
+        let publicKey: @convention(block) () -> String = { [weak self] in
+            do { return try self?.deviceKey().publicKey.rawRepresentation.base64EncodedString() ?? "" }
+            catch {
+                JSContext.current()?.exception = JSValue(newErrorFromMessage: error.localizedDescription, in: JSContext.current())
+                return ""
+            }
+        }
+        let sign: @convention(block) (JSValue) -> String = { [weak self] transcript in
+            guard let self, let bytes = JSBytes(transcript), bytes.count <= 4096,
+                  let signature = try? deviceKey().signature(for: bytes.data()) else { return "" }
+            return signature.base64EncodedString()
+        }
+        let pin: @convention(block) (String, String) -> String = { [weak self] scope, update in
+            self?.devicePin(scope, update) ?? "null"
+        }
+        let digest: @convention(block) (String) -> String = { invite in
+            Data(SHA256.hash(data: Data(invite.utf8))).base64EncodedString()
+        }
+        define("devicePublicKey", publicKey)
+        define("signDeviceChallenge", sign)
+        define("devicePin", pin)
+        define("inviteDigest", digest)
         define("post", post)
         define("reply", reply)
         define("log", log)
