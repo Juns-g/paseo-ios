@@ -21,22 +21,48 @@ public final class HostSession {
     public private(set) var providerChildren: [String: ProviderChildren] = [:]
     private var providerChildRevisions: [ProviderChildRef: Int] = [:]
     private var providerParentRevisions: [String: Int] = [:]
-    public private(set) var providerBases: [String: String] = [:]
+    public private(set) var providerBases: [String: String] = [:] {
+        didSet { listRevision &+= 1 }
+    }
     public private(set) var serverQueues: [String: ServerQueue] = [:]
     /// Live, unarchived agents, stamped with this host's id.
-    public private(set) var agents: [String: AgentSummary] = [:]
+    public private(set) var agents: [String: AgentSummary] = [:] {
+        didSet { listRevision &+= 1 }
+    }
     /// Exact-ID detail for open conversations outside the loaded directory pages.
-    private(set) var agentDetails: [String: AgentSummary] = [:]
+    private(set) var agentDetails: [String: AgentSummary] = [:] {
+        didSet { listRevision &+= 1 }
+    }
     private var folderWriteInProgress = false
     /// workspaceId → pinnedAt (ms) for pinned workspaces.
-    public private(set) var pinnedAt: [String: Double] = [:]
+    public private(set) var pinnedAt: [String: Double] = [:] {
+        didSet { listRevision &+= 1 }
+    }
     /// Archived agents, fetched on demand; nil until loaded.
-    public private(set) var archived: [AgentSummary]?
+    public private(set) var archived: [AgentSummary]? {
+        didSet { listRevision &+= 1 }
+    }
     /// Archived conversations standing in for pinned workspaces with nothing live listed, by id.
-    public private(set) var pinnedArchived: [String: AgentSummary] = [:]
+    public private(set) var pinnedArchived: [String: AgentSummary] = [:] {
+        didSet { listRevision &+= 1 }
+    }
     public private(set) var coldStart: ColdStart?
     public private(set) var latencyMs: Int?
     public private(set) var local: LocalLists
+    private(set) var hiddenForList: ListHidden {
+        didSet { listRevision &+= 1 }
+    }
+    struct ListHidden: Equatable {
+        let agents: Set<String>
+        let projects: Set<String>
+
+        init(_ local: LocalLists) {
+            agents = Set(local.hiddenAgents.keys)
+            projects = Set(local.hiddenProjects.keys)
+        }
+    }
+    @ObservationIgnored let listIdentity = UUID()
+    @ObservationIgnored private(set) var listRevision = 0
     /// The route the live connection uses (nil while not connected).
     public private(set) var activeRouteID: UUID?
     /// What the last attempt on each route found, for 设置 › 主机.
@@ -76,6 +102,8 @@ public final class HostSession {
     /// Set by `stop()`; a stopped session never connects again (a new one replaces it).
     @ObservationIgnored private var stopped = false
     @ObservationIgnored private var saveTask: Task<Void, Never>?
+    /// Cached rows do not drive permissions or turn completion until a live event confirms them.
+    @ObservationIgnored private var unconfirmedCachedIDs: Set<String> = []
     /// When each open conversation asked for its tail, for the open-time log line.
     @ObservationIgnored private var openStartedAt: [String: ContinuousClock.Instant] = [:]
     /// Finished conversations opened here; they show as seen while the daemon's clear is on its way.
@@ -104,11 +132,13 @@ public final class HostSession {
         var learnedServerId: (_ serverId: String) -> Void = { _ in }
     }
 
-    init(host: HostConfig, context: Context) {
+    init(host: HostConfig, context: Context, cache: DiskCache? = nil) {
         self.host = host
         self.context = context
-        cache = DiskCache(hostID: host.id)
-        local = LocalLists.load(for: host.id)
+        self.cache = cache ?? DiskCache(hostID: host.id)
+        let local = LocalLists.load(for: host.id)
+        self.local = local
+        hiddenForList = ListHidden(local)
         seen = SeenAttention.load(for: host.id)
     }
 
@@ -158,7 +188,9 @@ public final class HostSession {
     /// Shows the cached list right away, then connects.
     func start() {
         setAgents(cache.loadAgents())
-        pinnedAt = cache.loadPins()
+        unconfirmedCachedIDs = Set(agents.keys)
+        let cachedPins = cache.loadPins()
+        if pinnedAt != cachedPins { pinnedAt = cachedPins }
         connect()
     }
 
@@ -197,13 +229,17 @@ public final class HostSession {
         }
     }
 
+    private var hasVisibleAgents: Bool {
+        !agents.isEmpty || archived?.isEmpty == false || !pinnedStandIns.isEmpty
+    }
+
     public func refresh() async {
         guard connection == .connected, let bridge = try? await bridgeReady?.value else {
             reconnectIfNeeded()
             return
         }
         do {
-            try await bridge.listAgents()
+            try await bridge.listAgents(hasVisibleAgents: hasVisibleAgents)
             if archived != nil { await loadArchived() }
             if !pinnedAt.isEmpty { await loadPinnedAgents(bridge) }
             if server?.supportsFolders == true {
@@ -387,7 +423,7 @@ public final class HostSession {
             do { try await bridge.listPins() } catch { self?.record("warn", "工作区列表加载失败：\(error.localizedDescription)") }
         }
         do {
-            try await bridge.listAgents()
+            try await bridge.listAgents(hasVisibleAgents: hasVisibleAgents)
             for agentId in openAgents {
                 if info.supportsFolders || agents[agentId] == nil {
                     Task { try? await bridge.getAgentDetail(agentId) }
@@ -568,7 +604,7 @@ public final class HostSession {
                 Task {
                     guard let bridge = try? await connectedBridge() else { return }
                     if regainedDirectory {
-                        try? await bridge.listAgents()
+                        _ = try? await bridge.listAgents(hasVisibleAgents: hasVisibleAgents)
                         try? await bridge.listPins()
                     }
                     for agentId in openAgents {
@@ -579,49 +615,35 @@ public final class HostSession {
             }
         case .agentDetail(let incoming):
             let agent = stamped(incoming)
-            if openAgents.contains(agent.id) { agentDetails[agent.id] = agent }
-            if var live = agents[agent.id] {
-                live.folder = agent.folder
-                live.folderProject = agent.folderProject
-                agents[agent.id] = live
+            if openAgents.contains(agent.id), agentDetails[agent.id] != agent { agentDetails[agent.id] = agent }
+            if let live = agents[agent.id], let updated = withFolder(from: agent, in: live) {
+                agents[agent.id] = updated
                 scheduleAgentsSave()
             }
-            if let index = archived?.firstIndex(where: { $0.id == agent.id }) {
-                archived?[index].folder = agent.folder
-                archived?[index].folderProject = agent.folderProject
+            if let index = archived?.firstIndex(where: { $0.id == agent.id }),
+               let updated = withFolder(from: agent, in: archived![index]) {
+                archived?[index] = updated
             }
-            if pinnedArchived[agent.id] != nil {
-                pinnedArchived[agent.id]?.folder = agent.folder
-                pinnedArchived[agent.id]?.folderProject = agent.folderProject
+            if let pinned = pinnedArchived[agent.id], let updated = withFolder(from: agent, in: pinned) {
+                pinnedArchived[agent.id] = updated
             }
         case .agents(let reset, let upserts, let removals):
-            var pruned = false
-            for agent in upserts where openAgents.contains(agent.id) { agentDetails[agent.id] = stamped(agent) }
-            for id in removals { agentDetails[id] = nil }
-            for agent in upserts where seen.prune(agent) { pruned = true }
-            var removed = removals
-            // The first page arrives as upserts; the complete list follows as the reset.
-            agentsAreLive = true
-            if let started = bridgeStartedAt, coldStart?.firstListMs == nil {
-                coldStart?.firstListMs = started.elapsedMs
-            }
-            if reset {
-                let ids = Set(upserts.map(\.id))
-                removed = agents.keys.filter { !ids.contains($0) }
-                if seen.keep(ids) { pruned = true }
-                setAgents(upserts)
-            } else {
-                for agent in upserts { apply(agent) }
-                for id in removals { agents[id] = nil }
-            }
-            if pruned { seen.save(for: host.id) }
-            scheduleAgentsSave()
-            let changed = upserts.compactMap { incoming in agents[incoming.id] ?? archived?.first { $0.id == incoming.id } }
-            context.agentsChanged(changed, removed)
+            receiveAgents(reset: reset, upserts: upserts, removals: removals)
         case .pins(let reset, let pins):
-            if reset { pinnedAt = [:] }
-            for (workspaceId, at) in pins { pinnedAt[workspaceId] = at }
-            scheduleAgentsSave()
+            if reset {
+                let next = pins.compactMapValues { $0 }
+                if pinnedAt != next {
+                    pinnedAt = next
+                    scheduleAgentsSave()
+                }
+            } else {
+                var changed = false
+                for (id, at) in pins where pinnedAt[id] != at {
+                    pinnedAt[id] = at
+                    changed = true
+                }
+                if changed { scheduleAgentsSave() }
+            }
         case .timeline(let agentId, let epoch, let reset, let rows, let hasOlder):
             guard let model = timelines[agentId] else { return }
             if reset {
@@ -650,21 +672,79 @@ public final class HostSession {
             timelines[agentId]?.error = error
         case .workspaceName(let workspaceId, let name):
             // Agent updates carry the title only when the agent itself changes.
-            for (id, agent) in agents where agent.workspaceId == workspaceId && agent.workspaceName != name {
+            var changed = false
+            for id in agents.keys where agents[id]?.workspaceId == workspaceId && agents[id]?.workspaceName != name {
                 agents[id]?.workspaceName = name
+                changed = true
             }
+            if changed { scheduleAgentsSave() }
             if let archived {
-                self.archived = archived.map { agent in
+                let updated = archived.map { agent in
                     var agent = agent
                     if agent.workspaceId == workspaceId { agent.workspaceName = name }
                     return agent
                 }
+                if updated != archived { self.archived = updated }
             }
         }
     }
 
-    /// The SDK retries the dropped route on its own; with another route, give that 3 s and then race
-    /// them all (away from home Wi-Fi the LAN route never comes back).
+    private func withFolder(from incoming: AgentSummary, in agent: AgentSummary) -> AgentSummary? {
+        guard agent.folder != incoming.folder || agent.folderProject != incoming.folderProject else { return nil }
+        var updated = agent
+        updated.folder = incoming.folder
+        updated.folderProject = incoming.folderProject
+        return updated
+    }
+
+    private func receiveAgents(reset: Bool, upserts: [AgentSummary], removals: [String]) {
+        var pruned = false
+        for agent in upserts where seen.prune(agent) { pruned = true }
+        if reset, seen.keep(Set(upserts.map(\.id))) { pruned = true }
+        if pruned { seen.save(for: host.id) }
+        let normalized = upserts.map(stamped)
+
+        if !agentsAreLive { agentsAreLive = true }
+        if let started = bridgeStartedAt, coldStart?.firstListMs == nil {
+            coldStart?.firstListMs = started.elapsedMs
+        }
+
+        var changed: [AgentSummary] = []
+        var removed: [String] = []
+        if reset {
+            let next = liveDictionary(normalized)
+            changed = normalized.filter { !$0.isArchived && agents[$0.id] != $0 }
+            removed = agents.keys.filter { next[$0] == nil }
+            if !changed.isEmpty || !removed.isEmpty { agents = next }
+            if let archived, archived.contains(where: { next[$0.id] != nil }) {
+                self.archived = archived.filter { next[$0.id] == nil }
+            }
+            for id in pinnedArchived.keys.filter({ next[$0] != nil }) { pinnedArchived[id] = nil }
+            // An archive notification may have arrived while the reset was being assembled.
+            for agent in normalized where agent.isArchived && apply(agent) { changed.append(agent) }
+        } else {
+            for agent in normalized where apply(agent) { changed.append(agent) }
+            for id in removals where agents[id] != nil {
+                agents[id] = nil
+                removed.append(id)
+            }
+        }
+        for agent in normalized where openAgents.contains(agent.id) && agentDetails[agent.id] != agent {
+            agentDetails[agent.id] = agent
+        }
+        for id in removals where agentDetails[id] != nil { agentDetails[id] = nil }
+        if !changed.isEmpty || !removed.isEmpty { scheduleAgentsSave() }
+        if !unconfirmedCachedIDs.isEmpty {
+            let changedIDs = Set(changed.map(\.id))
+            for agent in normalized where unconfirmedCachedIDs.remove(agent.id) != nil && !changedIDs.contains(agent.id) {
+                changed.append(agent)
+            }
+            if reset { unconfirmedCachedIDs.removeAll() }
+            else { unconfirmedCachedIDs.subtract(removals) }
+        }
+        if !changed.isEmpty || !removed.isEmpty { context.agentsChanged(changed, removed) }
+    }
+
     private func scheduleFailover() {
         guard host.routes.count > 1, host.pinnedRouteID == nil, !stopped, context.autoReconnect(), failoverTask == nil else { return }
         failoverTask = Task {
@@ -685,20 +765,25 @@ public final class HostSession {
     }
 
     /// Archived agents leave the live list and join the archived one (if loaded), and back.
-    private func apply(_ agent: AgentSummary) {
-        let agent = stamped(agent)
+    @discardableResult
+    private func apply(_ agent: AgentSummary) -> Bool {
+        let current = agents[agent.id]
+        let archivedIndex = archived?.firstIndex { $0.id == agent.id }
+        let pinned = pinnedArchived[agent.id]
         if agent.isArchived {
-            agents[agent.id] = nil
-            if pinnedArchived[agent.id] != nil { pinnedArchived[agent.id] = agent }
-            if archived != nil {
-                archived!.removeAll { $0.id == agent.id }
-                archived!.insert(agent, at: 0)
+            if current != nil { agents[agent.id] = nil }
+            if let pinned, pinned != agent { pinnedArchived[agent.id] = agent }
+            if let archived, archivedIndex.map({ archived[$0] != agent }) ?? true {
+                if let archivedIndex { self.archived?.remove(at: archivedIndex) }
+                self.archived?.insert(agent, at: 0)
+                return true
             }
-        } else {
-            agents[agent.id] = agent
-            pinnedArchived[agent.id] = nil
-            archived?.removeAll { $0.id == agent.id }
+            return current != nil || (pinned != nil && pinned != agent)
         }
+        if current != agent { agents[agent.id] = agent }
+        if pinned != nil { pinnedArchived[agent.id] = nil }
+        if let archivedIndex { archived?.remove(at: archivedIndex) }
+        return current != agent || pinned != nil || archivedIndex != nil
     }
 
     /// The list arrives in pages and then as live batches; write the cache once it settles.
@@ -713,7 +798,12 @@ public final class HostSession {
     }
 
     private func setAgents(_ list: [AgentSummary]) {
-        agents = Dictionary(list.filter { !$0.isArchived }.map { ($0.id, stamped($0)) }, uniquingKeysWith: { $1 })
+        let next = liveDictionary(list.map(stamped))
+        if agents != next { agents = next }
+    }
+
+    private func liveDictionary(_ list: [AgentSummary]) -> [String: AgentSummary] {
+        Dictionary(list.lazy.filter { !$0.isArchived }.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
     }
 
     /// Mark-unread works per workspace on the daemon (it picks the workspace's latest
@@ -736,11 +826,20 @@ public final class HostSession {
         let missing = pinnedAt.keys.filter { !listed.contains($0) }
         guard !missing.isEmpty else { return }
         do {
-            let found = try await bridge.pinnedAgents(workspaceIds: missing)
-            for agent in found where !agent.isArchived { apply(agent) }
-            pinnedArchived = Dictionary(found.filter(\.isArchived).map { ($0.id, stamped($0)) }, uniquingKeysWith: { $1 })
+            receivePinnedAgents(try await bridge.pinnedAgents(workspaceIds: missing))
         } catch {
             record("warn", "置顶工作区的对话加载失败：\(error.localizedDescription)")
+        }
+    }
+
+    func receivePinnedAgents(_ incoming: [AgentSummary]) {
+        let normalized = incoming.map(stamped)
+        let changed = normalized.filter { !$0.isArchived && apply($0) }
+        let next = Dictionary(normalized.lazy.filter(\.isArchived).map { ($0.id, $0) }, uniquingKeysWith: { $1 })
+        if pinnedArchived != next { pinnedArchived = next }
+        if !changed.isEmpty {
+            scheduleAgentsSave()
+            context.agentsChanged(changed, [])
         }
     }
 
@@ -754,16 +853,28 @@ public final class HostSession {
     public func loadArchived() async {
         guard let bridge = try? await connectedBridge() else { return }
         do {
-            archived = try await bridge.listArchived().map(stamped)
+            receiveArchived(try await bridge.listArchived())
         } catch {
             record("error", "已归档列表加载失败：\(error.localizedDescription)")
         }
     }
 
+    func receiveArchived(_ incoming: [AgentSummary]) {
+        let next = incoming.map(stamped)
+        if archived != next { archived = next }
+    }
+
     // MARK: - Device-only lists
 
     func updateLocal(_ change: (inout LocalLists) -> Void) {
-        change(&local)
+        var next = local
+        change(&next)
+        guard next != local else { return }
+        if next.hiddenAgents != local.hiddenAgents || next.hiddenProjects != local.hiddenProjects {
+            let hidden = ListHidden(next)
+            if hiddenForList != hidden { hiddenForList = hidden }
+        }
+        local = next
         local.save(for: host.id)
     }
 
@@ -802,7 +913,7 @@ public final class HostSession {
 
     public func close(_ agentId: String) {
         openAgents.remove(agentId)
-        agentDetails[agentId] = nil
+        if agentDetails[agentId] != nil { agentDetails[agentId] = nil }
         serverQueues[agentId] = nil
         providerChildren[agentId] = nil
         providerParentRevisions[agentId] = nil
@@ -869,8 +980,14 @@ public final class HostSession {
 
     public func providers(cwd: String?) async throws -> [ProviderInfo] {
         let entries = try await connectedBridge().providers(cwd: cwd)
-        for entry in entries { providerBases[entry.id] = entry.baseProvider }
+        rememberProviderBases(entries)
         return entries
+    }
+
+    func rememberProviderBases(_ entries: [ProviderInfo]) {
+        for entry in entries where providerBases[entry.id] != entry.baseProvider {
+            providerBases[entry.id] = entry.baseProvider
+        }
     }
 
     public func workspaceChoices(projectId: String) async throws -> [WorkspaceOption] {

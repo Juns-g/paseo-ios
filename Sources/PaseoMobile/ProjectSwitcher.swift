@@ -87,72 +87,78 @@ private struct CompactCueLabel: LabelStyle {
 /// The compact strip under the title (the desktop's project rail, laid across): 全部, then every
 /// project. One tap switches the list under it; the strip scrolls sideways and keeps the current
 /// project in view.
-struct ProjectStrip: View {
-    let projects: [ProjectSummary]
-    let scope: String?
-    let select: (String?) -> Void
+struct ProjectStrip: View, Equatable {
+    let chips: [ListProjectChip]
+    /// The same AppStorage location for the lifetime of the strip, including when equality skips a render.
+    @Binding var selection: String
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.chips == rhs.chips }
+
+    private struct Position: Equatable {
+        let id: String
+        let index: Int
+    }
 
     var body: some View {
+        let index = chips.firstIndex(where: \.isSelected) ?? 0
+        let position = Position(id: chips[index].id, index: index)
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
-                GlassEffectContainer(spacing: 6) {
-                    HStack(spacing: 6) {
-                        chip(id: "", selected: scope == nil, tint: nil) {
-                            Text("全部")
-                        }
-                        ForEach(projects) { project in
-                            chip(id: project.id, selected: scope == project.id, tint: ProjectColor.color(for: project.projectKey)) {
-                                HStack(spacing: 5) {
-                                    Circle()
-                                        .fill(ProjectColor.color(for: project.projectKey))
-                                        .frame(width: 7, height: 7)
-                                    Text(project.name).lineLimit(1)
-                                    if project.needsInput > 0 {
-                                        Circle().fill(.orange).frame(width: 6, height: 6)
-                                    } else if project.unread > 0 || project.running > 0 {
-                                        Circle().fill(Color.accentColor).frame(width: 6, height: 6)
-                                    }
-                                }
-                            }
-                            .accessibilityValue(cueText(project))
-                        }
-                    }
-                    .padding(.horizontal)
-                    .padding(.vertical, 4)
+                HStack(spacing: 6) {
+                    ForEach(chips) { chip($0) }
                 }
+                .padding(.horizontal)
             }
             .scrollIndicators(.hidden)
-            .onAppear { proxy.scrollTo(scope ?? "", anchor: .center) }
-            .onChange(of: scope) { _, scope in
-                withAnimation(.snappy) { proxy.scrollTo(scope ?? "", anchor: .center) }
+            .accessibilityIdentifier("project-strip")
+            .onChange(of: position, initial: true) { old, current in
+                if old.id == current.id {
+                    proxy.scrollTo(current.id, anchor: .center)
+                } else {
+                    withAnimation(.snappy) { proxy.scrollTo(current.id, anchor: .center) }
+                }
             }
         }
     }
 
-    private func chip(id: String, selected: Bool, tint: Color?, @ViewBuilder label: () -> some View) -> some View {
-        Button {
-            select(id.isEmpty ? nil : id)
+    private func chip(_ chip: ListProjectChip) -> some View {
+        let tint = chip.id.isEmpty ? Color.accentColor : ProjectColor.color(for: chip.projectKey)
+        return Button {
+            guard !chip.isSelected, chip.id != selection else { return }
+            Haptics.play(.light)
+            withAnimation(.snappy) { selection = chip.id }
         } label: {
-            label()
-                .font(.subheadline.weight(selected ? .semibold : .regular))
-                .foregroundStyle(selected ? .primary : .secondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .frame(maxWidth: 200)
-                .contentShape(.capsule)
+            HStack(spacing: 5) {
+                if !chip.id.isEmpty {
+                    Circle().fill(tint).frame(width: 7, height: 7)
+                }
+                Text(chip.name).lineLimit(1)
+                if chip.attention != .none {
+                    Circle().fill(chip.attention == .needsInput ? Color.orange : Color.accentColor)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .font(.subheadline.weight(chip.isSelected ? .semibold : .regular))
+            .foregroundStyle(chip.isSelected ? .primary : .secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(maxWidth: 200)
+            .background(chip.isSelected ? tint.opacity(0.24) : Color(.secondarySystemBackground), in: .capsule)
+            .frame(minHeight: 44)
+            .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .glassEffect(selected ? .regular.tint((tint ?? .accentColor).opacity(0.35)).interactive() : .regular.interactive(), in: .capsule)
-        .id(id)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityAddTraits(chip.isSelected ? .isSelected : [])
+        .accessibilityValue(attentionText(chip.attention))
     }
 
-    private func cueText(_ project: ProjectSummary) -> String {
-        var parts = ["\(project.count) 个会话"]
-        if project.needsInput > 0 { parts.append("\(project.needsInput) 需要处理") }
-        if project.running > 0 { parts.append("\(project.running) 运行中") }
-        if project.unread > 0 { parts.append("\(project.unread) 未读") }
-        return parts.joined(separator: "，")
+    private func attentionText(_ attention: ListProjectChip.Attention) -> String {
+        switch attention {
+        case .none: ""
+        case .running: "运行中"
+        case .unread: "未读"
+        case .needsInput: "需要处理"
+        }
     }
 }
 
@@ -172,6 +178,9 @@ struct ProjectDrawer: View {
     @State private var query = ""
 
     var body: some View {
+        let shown = shown
+        let pinned = shown.filter(\.isPinned)
+        let rest = shown.filter { !$0.isPinned }
         TimelineView(.everyMinute) { context in
             List {
                 if needle.isEmpty {
@@ -191,8 +200,6 @@ struct ProjectDrawer: View {
                         }
                     }
                 }
-                let pinned = shown.filter(\.isPinned)
-                let rest = shown.filter { !$0.isPinned }
                 if !pinned.isEmpty {
                     Section("置顶") { ForEach(pinned) { projectRow($0, now: context.date) } }
                 }

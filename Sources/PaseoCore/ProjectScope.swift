@@ -55,7 +55,7 @@ public enum ProjectScope {
         base.provider = nil
         base.project = nil
         let listed = agents.filter { ListArrangement.isListed($0, base) }
-        let family = ListArrangement.family(listed, options: base)
+        let family = SubAgentFamily(listed, foldsWorkspaces: true, respectsFolders: true)
         var order: [String] = []
         var byKey: [String: ProjectSummary] = [:]
         for agent in listed {
@@ -77,7 +77,8 @@ public enum ProjectScope {
         return order.compactMap { byKey[$0] }.sorted { lhs, rhs in
             if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
             if lhs.latest != rhs.latest { return lhs.latest > rhs.latest }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            let comparison = lhs.name.localizedStandardCompare(rhs.name)
+            return comparison == .orderedSame ? lhs.id < rhs.id : comparison == .orderedAscending
         }
     }
 

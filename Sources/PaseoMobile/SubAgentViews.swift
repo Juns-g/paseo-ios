@@ -77,6 +77,7 @@ private struct SubAgentsSheet: View {
         let family = store.folded
         let children = family.children(of: parent)
         let session = store.session(for: parent)
+        let bases = session?.providerBases ?? [:]
         let native = session?.providerChildren[parent.id]
         let providerChildren = native?.children.sorted { $0.updatedAt > $1.updatedAt } ?? []
         let count = children.count + providerChildren.count
@@ -90,7 +91,9 @@ private struct SubAgentsSheet: View {
                             dismiss()
                             router.push(ref)
                         } label: {
-                            AgentRow(agent: child, context: AgentRowContext(now: context.date, showsPin: false, showsProject: false))
+                            let mark = ModelReference.mark(provider: child.provider, baseProvider: bases[child.provider], model: child.model)
+                            AgentRow(agent: child, context: AgentRowContext(now: context.date, providerMark: mark,
+                                                                            showsPin: false, showsProject: false))
                                 .contentShape(.rect)
                         }
                         .buttonStyle(.plain)
@@ -104,7 +107,7 @@ private struct SubAgentsSheet: View {
                                 } label: {
                                     HStack(spacing: 12) {
                                         ProviderMark(provider: ModelReference.mark(provider: child.provider,
-                                                                                  baseProvider: session?.providerBases[child.provider]),
+                                                                                  baseProvider: bases[child.provider]),
                                                      size: 20)
                                         VStack(alignment: .leading, spacing: 4) {
                                             Text(child.name)

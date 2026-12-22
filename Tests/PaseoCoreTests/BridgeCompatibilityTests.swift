@@ -11,6 +11,7 @@ private final class BridgeFixture: @unchecked Sendable {
     private var pins: [String: String] = [:]
     private var posts: [[String: Any]] = []
     private var requestId = 0
+    private var replies: [Int: (String?, String) -> Void] = [:]
 
     func start() async throws {
         let url = try #require(Bundle.module.url(forResource: "paseo-bridge", withExtension: "js"))
@@ -21,6 +22,9 @@ private final class BridgeFixture: @unchecked Sendable {
                 self.runtime.devicePin = { [weak self] scope, update in
                     if !update.isEmpty { self?.pins[scope] = update }
                     return self?.pins[scope] ?? "null"
+                }
+                self.runtime.onReply = { [weak self] id, error, value in
+                    self?.replies.removeValue(forKey: id)?(error, value)
                 }
                 self.runtime.onPost = { [weak self] json in
                     if let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] {
@@ -42,8 +46,7 @@ private final class BridgeFixture: @unchecked Sendable {
             runtime.queue.async {
                 self.requestId += 1
                 let current = self.requestId
-                self.runtime.onReply = { id, error, value in
-                    guard id == current else { return }
+                self.replies[current] = { error, value in
                     if let error { call.resume(throwing: BridgeError.remote(error)) }
                     else { call.resume(with: Result { try JSONDecoder().decode(T.self, from: Data(value.utf8)) }) }
                 }
@@ -90,6 +93,11 @@ private final class BridgeFixture: @unchecked Sendable {
     let fixtureMode = "auth";
     let feed = null;
     let fixtureDirectory = null;
+    let fixtureDirectoryID = "fixture-directory";
+    let directoryID = 0;
+    let heldPage = "";
+    const delayedPages = new Map();
+    let exactFolder = false;
     const fixtureFolder = { id: "folder-a", name: " Draft ", colorIndex: 2, updatedAt: 1767225600123 };
     function fixtureAgent(id, folder, project = "project-a", archived = false) {
         return {
@@ -124,7 +132,7 @@ private final class BridgeFixture: @unchecked Sendable {
     function folderUpdate(entry) {
         if (fixtureDirectory !== null && !entry.agent.archivedAt) {
             fixtureSession(fixtureDirectory, "agent_update", {
-                kind: "upsert", subscriptionId: "fixture-directory", ...entry,
+                kind: "upsert", subscriptionId: fixtureDirectoryID, ...entry,
             });
         }
     }
@@ -165,6 +173,24 @@ private final class BridgeFixture: @unchecked Sendable {
             entry.agent.metadata.monocodeFolder = { ...fixtureFolder, name: value, updatedAt: 1767225600124 };
             folderUpdate(entry);
         }
+        if (command === "directoryHold") heldPage = value;
+        if (command === "directoryRelease") {
+            delayedPages.get(value)?.();
+            delayedPages.delete(value);
+        }
+        if (command === "directoryDelta" && fixtureDirectory !== null) {
+            if (value === "first") {
+                folderUpdate({ ...fixtureEntries[0], agent: { ...fixtureEntries[0].agent, title: "New first title" } });
+                fixtureSession(fixtureDirectory, "agent_update", {
+                    kind: "remove", agentId: "task-b", subscriptionId: fixtureDirectoryID,
+                });
+                folderUpdate(fixtureAgent("task-live", fixtureFolder));
+            } else {
+                const entry = fixtureEntries.find(e => e.agent.id === "task-other");
+                folderUpdate({ ...entry, agent: { ...entry.agent, title: "New later title" } });
+            }
+        }
+        if (command === "directoryExact") exactFolder = true;
         if (command === "child" && feed !== null) {
             fixtureSession(feed, "agent.provider_subagents.update", {
                 kind: "upsert", subagent: fixtureChild(value, "shared", "completed"),
@@ -189,7 +215,8 @@ private final class BridgeFixture: @unchecked Sendable {
             switch (fixtureSockets.get(id)) {
                 case "legacy":
                 case "folders":
-                case "folders-readonly": fixtureInfo(id); break;
+                case "folders-readonly":
+                case "directory": fixtureInfo(id); break;
                 case "refused":
                     fixtureReceive(id, { type: "hello.rejected", reason: "auth_required", accepts: ["device_auth", "invite"] });
                     __native.wsClose(id, 4401, "Authentication required");
@@ -219,9 +246,38 @@ private final class BridgeFixture: @unchecked Sendable {
                 break;
             case "fetch_agents_request": {
                 const cursor = message.page?.cursor;
+                if (fixtureSockets.get(id) === "directory") {
+                    const page = cursor ?? "first";
+                    const pageEntries = {
+                        first: fixtureEntries.slice(0, 1),
+                        second: fixtureEntries.slice(1, 2),
+                        third: [fixtureEntries[2], fixtureEntries[5], fixtureEntries[6]],
+                    };
+                    // The first physical page can be empty while the server still has a cursor.
+                    const emptyFirst = fixtureMode === "directory-empty";
+                    const nextCursor = page === "first" ? "second" : page === "second" ? "third" : null;
+                    const send = () => {
+                        if (message.subscribe) {
+                            fixtureDirectory = id;
+                            fixtureDirectoryID = "fixture-directory-" + ++directoryID;
+                        }
+                        respond("fetch_agents_response", {
+                            entries: emptyFirst && page === "first" ? [] : pageEntries[page],
+                            subscriptionId: message.subscribe ? fixtureDirectoryID : undefined,
+                            pageInfo: { nextCursor, prevCursor: null, hasMore: nextCursor !== null },
+                        });
+                    };
+                    __native.post(JSON.stringify({ type: "fixturePage", name: page }));
+                    if (heldPage === page) delayedPages.set(page, send);
+                    else send();
+                    break;
+                }
                 const entries = fixtureEntries.filter(e => (message.filter?.includeArchived || !e.agent.archivedAt) &&
                     (!message.filter?.projectKeys || message.filter.projectKeys.includes(e.project?.projectKey)));
-                if (message.subscribe) fixtureDirectory = id;
+                if (message.subscribe) {
+                    fixtureDirectory = id;
+                    fixtureDirectoryID = "fixture-directory";
+                }
                 respond("fetch_agents_response", {
                     entries: cursor ? entries.slice(1) : entries.slice(0, 1),
                     subscriptionId: message.subscribe ? "fixture-directory" : undefined,
@@ -232,7 +288,10 @@ private final class BridgeFixture: @unchecked Sendable {
             }
             case "fetch_agent_request": {
                 const entry = fixtureEntries.find(e => e.agent.id === message.agentId);
-                respond("fetch_agent_response", { agent: entry?.agent ?? null, project: entry?.project ?? null, error: null });
+                const agent = exactFolder && message.agentId === "task-c" ? {
+                    ...entry.agent, metadata: { monocodeFolder: { ...fixtureFolder, name: "Exact folder" } },
+                } : entry?.agent;
+                respond("fetch_agent_response", { agent: agent ?? null, project: entry?.project ?? null, error: null });
                 break;
             }
             case "agent.metadata.update.request": {
@@ -666,4 +725,135 @@ func bridgeFolderWritesNeverSendToUnsupportedOrReadOnlyHost(mode: String) async 
     }
     let frames = try await fixture.events(of: "fixtureFolderPatch", as: FixtureFolderPatch.self)
     #expect(frames.isEmpty)
+}
+
+private struct FixturePage: Decodable, Sendable { let name: String }
+
+private extension BridgeFixture {
+    func waitForPage(_ name: String, count: Int = 1) async throws {
+        for _ in 0..<100 {
+            if try await events(of: "fixturePage", as: FixturePage.self).filter({ $0.name == name }).count >= count { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        Issue.record("The fixture never requested page \(name)")
+    }
+
+    func directoryEvents() async throws -> [(reset: Bool, agents: [AgentSummary], removals: [String])] {
+        try await events(of: "agents", as: BridgeEvent.self).compactMap {
+            if case .agents(let reset, let agents, let removals) = $0 { return (reset, agents, removals) }
+            return nil
+        }
+    }
+
+    func waitForDirectoryEvents(_ count: Int) async throws {
+        for _ in 0..<150 {
+            if try await directoryEvents().count >= count { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        Issue.record("The fixture never delivered \(count) directory events")
+    }
+}
+
+@Test(arguments: [false, true])
+func bridgeDirectoryPreviewsOnlyOnAnUncachedColdStart(swiftHasRows: Bool) async throws {
+    let fixture = BridgeFixture()
+    try await fixture.start()
+    defer { fixture.shutdown() }
+    await fixture.fixture("mode", "directory")
+    let connect = fixtureConnect.replacingOccurrences(of: "false", with: "true")
+    let _: ServerInfo = try await fixture.request("connect", connect)
+    await fixture.fixture("mode", "directory-empty")
+    await fixture.fixture("directoryHold", "third")
+    let visibility = swiftHasRows ? #"{"hasVisibleAgents":true}"# : "{}"
+    async let initial: FixtureList = fixture.request("listAgents", visibility)
+    try await fixture.waitForPage("third")
+    let preview = try await fixture.directoryEvents()
+    #expect(preview.map(\.reset) == (swiftHasRows ? [] : [false]))
+    if !swiftHasRows { #expect(preview.first?.agents.map(\.id) == ["task-b"]) }
+    await fixture.fixture("directoryHold", "")
+    await fixture.fixture("directoryRelease", "third")
+    let initialResult = try await initial
+    #expect(initialResult.count == 4)
+    let loaded = try await fixture.directoryEvents()
+    #expect(loaded.map(\.reset) == (swiftHasRows ? [true] : [false, true]))
+    #expect(loaded.last?.agents.map(\.id) == ["task-b", "task-c", "task-other", "task-standalone"])
+
+    let refreshed: FixtureList = try await fixture.call("listAgents")
+    #expect(refreshed.count == 4)
+    #expect(try await fixture.directoryEvents().dropFirst(loaded.count).map(\.reset) == [true])
+
+    await fixture.fixture("mode", "directory")
+    await fixture.fixture("dropFolderSocket", "")
+    try await fixture.waitForDirectoryEvents(loaded.count + 2)
+    #expect(try await fixture.directoryEvents().dropFirst(loaded.count).map(\.reset) == [true, true])
+
+    // A replacement client starts without any JSC visibility history, just like a route switch.
+    let _: ServerInfo = try await fixture.request("connect", connect)
+    let _: FixtureList = try await fixture.request("listAgents", #"{"hasVisibleAgents":true}"#)
+    #expect(try await fixture.directoryEvents().dropFirst(loaded.count).map(\.reset) == [true, true, true])
+}
+
+@Test func bridgeDirectoryKeepsLiveEventsAndExactDetailAcrossWarmPages() async throws {
+    let fixture = BridgeFixture()
+    try await fixture.start()
+    defer { fixture.shutdown() }
+    await fixture.fixture("mode", "directory")
+    let _: ServerInfo = try await fixture.request("connect", fixtureConnect)
+    let _: FixtureList = try await fixture.request("listAgents", #"{"hasVisibleAgents":true}"#)
+
+    await fixture.fixture("directoryHold", "first")
+    async let refreshing: FixtureList = fixture.call("listAgents")
+    try await fixture.waitForPage("first", count: 2)
+    await fixture.fixture("directoryDelta", "first")
+    try await fixture.waitForDirectoryEvents(2)
+    let whileFirstInFlight = try #require(try await fixture.directoryEvents().last)
+    #expect(!whileFirstInFlight.reset && whileFirstInFlight.removals == ["task-b"])
+    #expect(whileFirstInFlight.agents.map(\.id) == ["task-a", "task-live"])
+
+    await fixture.fixture("directoryHold", "third")
+    await fixture.fixture("directoryRelease", "first")
+    try await fixture.waitForPage("third", count: 2)
+    await fixture.fixture("directoryExact", "")
+    let _: [String: String] = try await fixture.call("getAgentDetail", ["agentId": "task-c"])
+    await fixture.fixture("directoryDelta", "later")
+    try await fixture.waitForDirectoryEvents(3)
+    await fixture.fixture("directoryRelease", "third")
+    let refreshResult = try await refreshing
+    #expect(refreshResult.count == 5)
+
+    let events = try await fixture.directoryEvents()
+    #expect(events.map(\.reset) == [true, false, false, true])
+    #expect(events[2].agents.map(\.title) == ["New later title"])
+    let final = try #require(events.last?.agents)
+    #expect(final.map(\.id) == ["task-a", "task-c", "task-other", "task-standalone", "task-live"])
+    #expect(final.first { $0.id == "task-a" }?.title == "New first title")
+    #expect(final.first { $0.id == "task-other" }?.title == "New later title")
+    #expect(final.first { $0.id == "task-c" }?.folder?.name == "Exact folder")
+}
+
+@Test(arguments: ["first", "third"])
+func bridgeDirectoryDiscardsSupersededPages(heldPage: String) async throws {
+    let fixture = BridgeFixture()
+    try await fixture.start()
+    defer { fixture.shutdown() }
+    await fixture.fixture("mode", "directory")
+    let _: ServerInfo = try await fixture.request("connect", fixtureConnect)
+    await fixture.fixture("directoryHold", heldPage)
+    async let old: FixtureList = fixture.call("listAgents")
+    try await fixture.waitForPage(heldPage)
+    let initialEvents = try await fixture.directoryEvents()
+    #expect(initialEvents.map(\.reset) == (heldPage == "first" ? [] : [false]))
+    await fixture.fixture("directoryHold", "")
+    let _: FixtureList = try await fixture.call("listAgents")
+    await fixture.fixture("directoryRelease", heldPage)
+    if heldPage == "first" {
+        // The replaced subscription was released before its bootstrap response arrived.
+        do {
+            _ = try await old
+            Issue.record("The superseded bootstrap should have been cancelled")
+        } catch is BridgeError {}
+    } else {
+        _ = try await old
+    }
+    #expect(try await fixture.directoryEvents().dropFirst(initialEvents.count).map(\.reset) == [true])
 }

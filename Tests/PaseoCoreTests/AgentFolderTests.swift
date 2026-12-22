@@ -136,3 +136,89 @@ private func conversation(_ id: String, host: UUID, project: String? = "project-
     #expect(ModelReference.mark(provider: "custom-fixture", aliases: ["example/gpt-demo"]) == "codex")
     #expect(ModelReference.mark(provider: "custom-fixture") == "custom-fixture")
 }
+
+@Test func emptyAndFoldersOnlyProjectsUseReachableControlRows() throws {
+    let host = UUID()
+    let folder = try #require(AgentFolder(id: "drafts", name: "Drafts", updatedAt: 10))
+    let member = conversation("folder-only", host: host, at: 30, folder: folder)
+    let options = ListOptions(grouping: .project)
+    let sectionID = "project:\(member.scopedProjectKey)"
+    let folderID = try #require(member.folderKey?.id)
+
+    func plan(_ agents: [AgentSummary], collapsed: Set<String> = [], folders: Set<String> = [],
+              pins: [String: Double] = [:]) -> [ListRenderSection] {
+        let sections = ListArrangement.sections(agents, pinnedAt: pins, options: options)
+        return ListArrangement.renderPlan(sections, collapsed: collapsed,
+                                          collapsedFolders: [host: folders], pinnedLimit: 5)
+    }
+    #expect(plan([]).isEmpty)
+    let expanded = plan([member])
+    #expect(expanded.map(\.id) == [sectionID, folderID])
+    #expect(expanded.map(\.header) == [.row, .section])
+    #expect(expanded[0].section.projectRowCount == 1)
+    #expect(expanded[1].agents.map(\.id) == [member.id])
+
+    // A folder move during the More dialog retains the old row's parent until the dialog closes.
+    var moved = member
+    moved.folder = nil
+    let held = ListArrangement.holding(ListArrangement.sections([moved], pinnedAt: [:], options: options),
+                                       in: expanded.map(\.section))
+    let heldPlan = ListArrangement.renderPlan(held, collapsed: [], collapsedFolders: [:], pinnedLimit: 5)
+    #expect(heldPlan.map(\.id) == [sectionID, folderID])
+    #expect(heldPlan.map(\.header) == [.row, .section])
+    #expect(heldPlan.flatMap(\.agents) == [moved])
+
+    let closedProject = plan([member], collapsed: [sectionID])
+    #expect(closedProject.map(\.id) == [sectionID])
+    #expect(closedProject.first?.header == .row && closedProject.first?.isCollapsed == true)
+
+    let closedFolder = plan([member], folders: [folderID])
+    #expect(closedFolder.map(\.id) == [sectionID, folderID])
+    #expect(closedFolder.map(\.header) == [.row, .row])
+    #expect(closedFolder.last?.isCollapsed == true)
+    #expect(closedFolder.flatMap(\.agents).isEmpty)
+
+    let pin = try #require(member.pinKey)
+    let pinned = plan([member], pins: [pin: 1])
+    #expect(pinned.map(\.header) == [.section, .row, .row])
+    #expect(pinned.flatMap(\.agents).map(\.id) == [member.id])
+    if case .folder(let group) = pinned.last?.section.kind { #expect(group.count == 1) }
+    else { Issue.record("A pinned-only folder lost its control row") }
+}
+
+@Test func mixedProjectRenderPlanKeepsPinsFoldersAndLooseRowsDistinct() throws {
+    let host = UUID()
+    let folder = try #require(AgentFolder(id: "drafts", name: "Drafts", updatedAt: 10))
+    let pinned = conversation("pinned", host: host, workspace: "pin", at: 55, folder: folder)
+    let member = conversation("folder-member", host: host, workspace: "folder", at: 40, folder: folder)
+    let loose = conversation("loose", host: host, workspace: "loose", at: 50)
+    var archived = conversation("archive", host: host, workspace: "archive", at: 10, folder: folder)
+    archived.archivedAt = 10
+    let pin = try #require(pinned.pinKey)
+    let sectionID = "project:\(member.scopedProjectKey)"
+    let folderID = try #require(member.folderKey?.id)
+
+    func plan(_ agents: [AgentSummary], _ options: ListOptions, collapsed: Set<String> = []) -> [ListRenderSection] {
+        let sections = ListArrangement.sections(agents, pinnedAt: [pin: 1], options: options,
+                                                folderSource: [pinned, member, loose, archived])
+        return ListArrangement.renderPlan(sections, collapsed: collapsed, collapsedFolders: [:], pinnedLimit: 5)
+    }
+    let live = [pinned, member, loose]
+    let options = ListOptions(grouping: .project)
+    let expanded = plan(live, options)
+    #expect(expanded.map(\.id) == ["pinned", sectionID, folderID, "project-loose:\(member.scopedProjectKey)"])
+    #expect(expanded.map(\.header) == [.section, .row, .section, .none])
+    #expect(expanded[1].section.projectRowCount == 2)
+    if case .folder(let group) = expanded[2].section.kind { #expect(group.count == 3) }
+    else { Issue.record("The folder lost its member count") }
+    #expect(expanded.flatMap(\.agents).map(\.id) == [pinned.id, member.id, loose.id])
+    #expect(plan(live, options, collapsed: [sectionID]).flatMap(\.agents).map(\.id) == [pinned.id])
+    #expect(plan(live, ListOptions()).flatMap(\.agents).map(\.id) == [pinned.id, member.id, loose.id])
+
+    let filtered = plan(live, ListOptions(grouping: .project, query: "loose", hiddenAgents: [pinned.key]))
+    #expect(filtered.map(\.header) == [.section])
+    #expect(filtered.flatMap(\.agents).map(\.id) == [loose.id])
+    let archivePlan = plan([archived], ListOptions(grouping: .project, filter: .archived))
+    #expect(archivePlan.map(\.header) == [.row, .section])
+    #expect(archivePlan.flatMap(\.agents).map(\.id) == [archived.id])
+}

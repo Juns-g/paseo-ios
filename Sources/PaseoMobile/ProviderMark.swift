@@ -126,11 +126,7 @@ struct ProviderArt: Sendable {
 
     /// The provider's name as its menu entry reads; Monocode's HARNESS_NAMES, plus Paseo's own ids.
     static func displayName(for provider: String) -> String {
-        let names = ["claude": "Claude", "codex": "Codex", "cursor": "Cursor", "grok": "Grok", "opencode": "OpenCode", "pi": "Pi",
-                     "omp": "OMP", "fx": "FX", "hermes": "Hermes", "antigravity": "Antigravity", "devin": "Devin",
-                     "gemini": "Gemini", "deepseek": "DeepSeek", "trae": "TRAE", "copilot": "Copilot", "kiro": "Kiro", "minimax": "MiniMax"]
-        let id = canonical(ModelReference.mark(provider: provider))
-        return names[id] ?? (provider.isEmpty ? provider : provider.prefix(1).uppercased() + provider.dropFirst())
+        ModelReference.providerDisplayName(provider)
     }
 
     /// Paseo ids that are another id's mark.

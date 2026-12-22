@@ -22,119 +22,108 @@ struct ConversationListView: View {
     @State private var moreFor: AgentSummary?
     /// Row order frozen while a row's dialog is open, so live activity can't move the row
     /// out from under its popover (running agents re-sort as they work).
-    @State private var held: [ListSection]?
+    @State private var held: ConversationListSnapshot?
     /// Only one host's conversations (the official sidebar's host filter); empty for all hosts.
     @AppStorage(Pref.listHost) private var hostFilterID = ""
     /// The project the list is scoped to (a `scopedProjectKey`), empty for every project; Monocode's
     /// drawer switches the screen to one project. Restored at launch while that project is listed.
     @AppStorage(Pref.listProject) private var projectScopeID = ""
     @State private var showsProjects = false
+    @State private var searchPresented = false
     @FocusState private var searchFocused: Bool
+    @State private var renderCache = ConversationListCache()
 
     var body: some View {
-        let projects = projects
-        let scope = ProjectScope.resolve(projectScopeID, in: projects)
-        let sections = sections
-        let badges = rowBadges
-        let family = store.subAgents
-        // What each row holds, as the list folded it (sub-agents, and the rest of a workspace).
-        let folded = ListArrangement.family(listSource, options: listOptions)
-        let holder = selectionHolder(in: sections, folded: folded)
-        TimelineView(.everyMinute) { context in
-            list(highlighting: holder) {
-                ForEach(Array(sections.enumerated()).filter {
-                    $0.element.parentSectionID.map { !store.collapsedSections.contains($0) } ?? true
-                }, id: \.element.id) { index, section in
-                    Section {
-                        if !isCollapsed(section) {
-                            ForEach(visibleAgents(in: section), id: \.key) { agent in
-                                row(agent, context: AgentRowContext(
-                                    now: context.date,
-                                    showsPin: section.kind != .pinned && store.isPinned(agent),
-                                    showsProject: showsProject(in: section, scoped: scope != nil && !isSearching),
-                                    hostBadge: agent.hostID.flatMap { badges[$0] },
-                                    subAgents: folded.rollup(of: agent),
-                                    parentTitle: family.parent(of: agent)?.displayTitle), holdsSelection: agent.ref == holder)
+        let snapshot = renderCache.snapshot(store: store, options: ListOptions(
+            grouping: grouping, sort: sort, filter: filter, query: query, provider: providerFilter,
+            host: UUID(uuidString: hostFilterID)), projectSelection: projectScopeID)
+        let collapsed = store.collapsedSections
+        let collapsedFolders = Dictionary(uniqueKeysWithValues: store.enabledSessions.map { ($0.id, $0.local.collapsedSections) })
+        let plan = renderCache.plan(for: snapshot, holding: held, collapsed: collapsed, collapsedFolders: collapsedFolders,
+                                    pinnedLimit: showsAllPinned ? nil : Self.pinnedPreview)
+        let holder = snapshot.selectionHolder(for: selection?.wrappedValue, in: plan)
+
+        VStack(spacing: 0) {
+            // A sibling of the List, so neither bounce nor refresh draws through the strip.
+            if !snapshot.isSearching && (snapshot.projects.count > 1 || snapshot.scope != nil) {
+                VStack(spacing: 0) {
+                    ProjectStrip(chips: snapshot.chips, selection: $projectScopeID).equatable()
+                    Divider()
+                }
+                .background(Color(.systemBackground))
+            }
+            TimelineView(.everyMinute) { context in
+                list(highlighting: holder) {
+                    ForEach(plan.sections) { block in
+                        if block.header == .row {
+                            sectionHeader(block)
+                                .listRowSeparator(.hidden)
+                        } else {
+                            Section {
+                                sectionRows(block, snapshot: snapshot, now: context.date, holder: holder)
+                            } header: {
+                                if block.header == .section { sectionHeader(block) }
                             }
-                            if section.kind == .pinned && section.agents.count > Self.pinnedPreview {
-                                Button(showsAllPinned ? "收起" : "显示全部 \(section.agents.count) 个") {
-                                    withAnimation(.snappy) { showsAllPinned.toggle() }
-                                }
-                                .font(.subheadline)
-                                // Breathing room above (it follows a row) and little below (the next
-                                // section's header already adds its own).
-                                .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 4, trailing: 16))
-                                .listRowSeparator(.hidden, edges: .bottom)
-                            }
-                        }
-                    } header: {
-                        if case .folder(let folder) = section.kind {
-                            AgentFolderHeader(group: folder)
-                        } else if let title = ListArrangement.headerTitle(at: index, in: sections) {
-                            header(section, title: title)
                         }
                     }
                 }
+                .listStyle(.plain)
+                .refreshable { await store.refresh() }
             }
-            .listStyle(.plain)
+            .overlay { emptyState(isEmpty: plan.sections.isEmpty, archiveLoaded: snapshot.archiveLoaded) }
+            .overlay(alignment: .top) { ConnectionBanner() }
         }
-        .overlay { emptyState(isEmpty: sections.isEmpty) }
-        .animation(.snappy, value: store.collapsedSections)
-        .onChange(of: moreFor?.key) { _, key in held = key == nil ? nil : arrangedSections }
-        // Its conversation left (archived elsewhere, its host turned off): close the dialog, unfreeze.
-        .onChange(of: moreForIsGone) { _, gone in if gone { moreFor = nil } }
-        .refreshable { await store.refresh() }
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "搜索标题、项目或标签")
+        .onChange(of: moreFor?.key) { _, key in held = key == nil ? nil : snapshot }
+        // Its conversation left (archived elsewhere or its host turned off).
+        .onChange(of: moreFor?.ref.map { !snapshot.contains($0) }) { _, gone in if gone == true { moreFor = nil } }
+        .searchable(text: $query, isPresented: $searchPresented, placement: .toolbar, prompt: "搜索标题、项目或标签")
+        .searchToolbarBehavior(.minimize)
         .searchFocused($searchFocused)
-        .onChange(of: router.searchRequests) { searchFocused = true }
-        // Over the rows, not above them: a host dropping never moves the list.
-        .overlay(alignment: .top) { ConnectionBanner() }
-        // The project rail across the top, as a bar (rows blur under it); search looks through every
-        // project, so it steps aside then.
-        .safeAreaBar(edge: .top, spacing: 0) {
-            if !isSearching && (projects.count > 1 || scope != nil) {
-                ProjectStrip(projects: projects, scope: scope) { pickScope($0) }
-            }
+        .onChange(of: router.searchRequests) {
+            searchPresented = true
+            searchFocused = true
         }
-        // No subtitle under the large title (it sat on top of it); a host filter names the host instead.
-        .navigationTitle(title)
+        .navigationTitle(title(snapshot))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(Color(.systemBackground), for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         .toolbarTitleMenu { hostMenu }
-        .toolbar { toolbar }
-        .toolbar { projectsButton(projects: projects, scope: scope) }
+        .toolbar { toolbar(snapshot) }
+        .toolbar { projectsButton(snapshot) }
         .sheet(isPresented: $showsProjects) {
             NavigationStack {
-                ProjectDrawer(projects: projects, total: projects.reduce(0) { $0 + $1.count }, scope: scope,
-                              hostNames: hostFilter == nil ? store.hostNames : [:]) { pickScope($0) }
+                ProjectDrawer(projects: snapshot.projects, total: snapshot.projectTotal, scope: snapshot.scope,
+                              hostNames: snapshot.hostNames) { pickScope($0, current: snapshot.scope) }
             }
             .presentationDetents([.medium, .large])
             .presentationSizing(.form)
         }
         // ⌘N starts in the scope too.
-        .onChange(of: scopedProject(scope, in: projects)?.id, initial: true) {
-            let project = scopedProject(scope, in: projects)
-            router.scope = project.map { .init(hostID: $0.hostID, projectKey: $0.projectKey) }
+        .onChange(of: snapshot.scopedProject?.id, initial: true) {
+            router.scope = snapshot.scopedProject.map { .init(hostID: $0.hostID, projectKey: $0.projectKey) }
         }
         .onChange(of: router.projectStep) { _, step in
             guard let step else { return }
             router.projectStep = nil
-            pickScope(ProjectScope.step(from: scope, by: step, in: projects))
+            pickScope(ProjectScope.step(from: snapshot.scope, by: step, in: snapshot.projects), current: snapshot.scope)
         }
         .task(id: filter) {
             if filter == .archived { await store.loadArchived() }
         }
         #if DEBUG
-        .task(id: store.activeSession?.agentsAreLive) { await presentFromLaunchArguments() }
+        .task(id: store.activeSession?.agentsAreLive) {
+            await presentFromLaunchArguments(first: plan.sections.first(where: { !$0.agents.isEmpty })?.agents.first)
+        }
         #endif
     }
 
     #if DEBUG
     /// Read-only screenshots of the row dialogs: `-PaseoMore first|<id>`, `-PaseoLabel first|<id>`,
     /// `-PaseoRename first|<id>` (with `-PaseoOpen list`, so the session can't change anything).
-    private func presentFromLaunchArguments() async {
+    private func presentFromLaunchArguments(first: AgentSummary?) async {
         guard store.activeSession?.agentsAreLive == true else { return }
         try? await Task.sleep(for: .seconds(1.5))
         let defaults = UserDefaults.standard
-        let first = sections.first.flatMap { visibleAgents(in: $0).first }
         func agent(_ key: String) -> AgentSummary? {
             guard let value = defaults.string(forKey: key) else { return nil }
             return value == "first" ? first : store.ref(forAgentId: value).flatMap(store.agent)
@@ -144,23 +133,6 @@ struct ConversationListView: View {
         if let agent = agent("PaseoRename") { actions.renaming = agent }
     }
     #endif
-
-    /// The row standing for the open conversation when that conversation isn't a row itself: a
-    /// conversation folded under another row (its parent, its workspace's lead, or theirs) highlights
-    /// that row, so the sidebar shows where you are.
-    private func selectionHolder(in sections: [ListSection], folded: SubAgentFamily) -> AgentRef? {
-        guard let ref = selection?.wrappedValue, var agent = store.agent(ref) else { return nil }
-        let rows = Set(sections.filter { !isCollapsed($0) && ($0.parentSectionID.map {
-            !store.collapsedSections.contains($0)
-        } ?? true) }.flatMap { visibleAgents(in: $0).map(\.key) })
-        guard !rows.contains(agent.key) else { return nil }
-        var seen: Set<String> = [agent.key]
-        while let holder = folded.holder(of: agent), seen.insert(holder.key).inserted {
-            if rows.contains(holder.key) { return holder.ref }
-            agent = holder
-        }
-        return nil
-    }
 
     /// With a selection the rows select (and highlight) instead of pushing.
     @ViewBuilder private func list(highlighting holder: AgentRef?, @ViewBuilder _ content: () -> some View) -> some View {
@@ -174,107 +146,38 @@ struct ConversationListView: View {
     /// Pinned shows its first few until expanded, so it never pushes the rest off screen.
     private static let pinnedPreview = 5
 
-    private var sections: [ListSection] {
-        let sections = arrangedSections
-        return held.map { ListArrangement.holding(sections, in: $0) } ?? sections
-    }
-
-    /// Every enabled host's conversations in one list (or the filtered host's).
-    private var arrangedSections: [ListSection] {
-        ListArrangement.sections(listSource, pinnedAt: store.pinKeys, options: listOptions,
-                                 folderSource: store.folderPresentationAgents)
-    }
-
-    private var listOptions: ListOptions {
-        var options = unscopedOptions
-        // Search stays global, so a conversation in another project can still be found and opened.
-        options.project = isSearching ? nil : scope
-        return options
-    }
-
-    /// The list's options before the project scope.
-    private var unscopedOptions: ListOptions {
-        let hidden = store.hiddenKeys
-        return ListOptions(grouping: grouping, sort: sort, filter: filter, query: query,
-                           provider: providerFilter, host: hostFilter, hiddenAgents: hidden.agents, hiddenProjects: hidden.projects,
-                           hostNames: hostFilter == nil ? store.hostNames : [:])
-    }
-
-    private var isSearching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
-
-    /// The projects the list can be scoped to (hidden ones and other hosts' under a host filter left
-    /// out), pinned first, then by latest activity.
-    private var projects: [ProjectSummary] {
-        ProjectScope.projects(store.allAgents + store.pinnedStandIns, pinnedAt: store.pinKeys, options: unscopedOptions)
-    }
-
-    /// The current project scope, while that project is still listed; nil for every project.
-    private var scope: String? {
-        projectScopeID.isEmpty ? nil : ProjectScope.resolve(projectScopeID, in: projects)
-    }
-
-    private func scopedProject(_ scope: String?, in projects: [ProjectSummary]) -> ProjectSummary? {
-        scope.flatMap { id in projects.first { $0.id == id } }
-    }
-
-    private func pickScope(_ id: String?) {
-        guard id != scope else { return }
+    private func pickScope(_ id: String?, current: String?) {
+        guard id != current else { return }
         Haptics.play(.light)
         withAnimation(.snappy) { projectScopeID = id ?? "" }
     }
 
-    private var listSource: [AgentSummary] {
-        filter == .archived ? store.archivedAgents ?? [] : store.allAgents + store.pinnedStandIns
-    }
-
-    /// The filtered host, while it is still enabled.
-    private var hostFilter: UUID? {
-        UUID(uuidString: hostFilterID).flatMap { id in store.enabledHosts.contains { $0.id == id } ? id : nil }
-    }
-
-    /// Rows say which host they're on when more than one is shown (computed once per list body).
-    private var rowBadges: [UUID: String] {
-        store.showsHostBadges && hostFilter == nil ? store.hostBadges : [:]
-    }
-
-    private var moreForIsGone: Bool {
-        guard let moreFor else { return false }
-        return moreFor.ref.flatMap(store.agent) == nil
-    }
-
-    private var title: String {
+    private func title(_ snapshot: ConversationListSnapshot) -> String {
         let base = filter == .all ? "会话" : filter.title
-        if let project = scopedProject(scope, in: projects) {
-            // The project's name; its host too when several are shown (as project sections say).
-            let host = hostFilter == nil && store.enabledHosts.count > 1 ? project.hostID.flatMap { store.hostNames[$0] } : nil
-            let name = host.map { "\(project.name) · \($0)" } ?? project.name
-            return filter == .all ? name : "\(name) · \(base)"
+        guard let prefix = snapshot.titlePrefix else { return base }
+        return filter == .all ? prefix : "\(prefix) · \(base)"
+    }
+
+    @ViewBuilder private func sectionRows(_ block: ListRenderSection, snapshot: ConversationListSnapshot,
+                                          now: Date, holder: AgentRef?) -> some View {
+        let section = block.section
+        let showProject = showsProject(in: section, scoped: snapshot.scope != nil && !snapshot.isSearching)
+        ForEach(block.agents, id: \.key) { agent in
+            let details = snapshot.rowDetails[agent.key]!
+            row(agent, context: AgentRowContext(now: now, providerMark: details.providerMark,
+                                               showsPin: section.kind != .pinned && details.isPinned,
+                                               showsProject: showProject, hostBadge: details.hostBadge,
+                                               subAgents: details.subAgents, parentTitle: details.parentTitle),
+                details: details, holdsSelection: agent.ref == holder)
         }
-        guard let hostFilter, let name = store.hostNames[hostFilter] else { return base }
-        return filter == .all ? name : "\(name) · \(base)"
-    }
-
-    /// The providers the list has conversations from, plus the one being filtered on.
-    private var providers: [String] {
-        var ids = Set(store.allAgents.map(\.provider))
-        if let providerFilter { ids.insert(providerFilter) }
-        return ids.sorted { ProviderArt.displayName(for: $0).localizedStandardCompare(ProviderArt.displayName(for: $1)) == .orderedAscending }
-    }
-
-    private func filterMark(for provider: String) -> String {
-        let host = hostFilter
-        let project = isSearching ? nil : scope
-        let marks = Set(store.allAgents.lazy.filter {
-            $0.provider == provider && (host == nil || $0.hostID == host) &&
-                (project == nil || $0.scopedProjectKey == project)
-        }.map { $0.providerMark(in: store) })
-        return marks.count == 1 ? marks.first ?? provider : ModelReference.mark(provider: provider)
-    }
-
-    private var isFiltering: Bool { filter != .all || providerFilter != nil || hostFilter != nil }
-
-    private func visibleAgents(in section: ListSection) -> ArraySlice<AgentSummary> {
-        section.kind == .pinned && !showsAllPinned ? section.agents.prefix(Self.pinnedPreview) : section.agents[...]
+        if section.kind == .pinned && section.agents.count > Self.pinnedPreview {
+            Button(showsAllPinned ? "收起" : "显示全部 \(section.agents.count) 个") {
+                withAnimation(.snappy) { showsAllPinned.toggle() }
+            }
+            .font(.subheadline)
+            .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 4, trailing: 16))
+            .listRowSeparator(.hidden, edges: .bottom)
+        }
     }
 
     /// `scoped`: the list shows one project's rows (search looks everywhere, so rows say theirs).
@@ -289,12 +192,12 @@ struct ConversationListView: View {
 
     // MARK: Rows
 
-    private func row(_ agent: AgentSummary, context: AgentRowContext, holdsSelection: Bool = false) -> some View {
+    private func row(_ agent: AgentSummary, context: AgentRowContext, details: ListRowDetails, holdsSelection: Bool) -> some View {
         NavigationLink(value: agent.ref) {
             if compact {
-                CompactAgentRow(agent: agent, context: context)
+                CompactAgentRow(agent: agent, context: context).equatable()
             } else {
-                AgentRow(agent: agent, context: context)
+                AgentRow(agent: agent, context: context).equatable()
             }
         }
         .navigationLinkIndicatorVisibility(.hidden)
@@ -305,14 +208,14 @@ struct ConversationListView: View {
         .listRowInsets(compact ? nil : RowMetrics.insets)
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             if !agent.isArchived {
-                if agent.isUnread || store.canMarkUnread(agent) {
+                if agent.isUnread || details.canMarkUnread {
                     Button(agent.isUnread ? "已读" : "未读", systemImage: agent.isUnread ? "envelope.open.fill" : "envelope.badge.fill") {
                         actions.toggleRead(agent)
                     }
                     .tint(.indigo)
                 }
-                if store.canPin(agent), agent.workspaceId != nil {
-                    let pinned = store.isPinned(agent)
+                if details.canPin {
+                    let pinned = details.isPinned
                     Button(pinned ? "取消置顶" : "置顶", systemImage: pinned ? "pin.slash.fill" : "pin.fill") {
                         actions.togglePinned(agent)
                     }
@@ -331,7 +234,7 @@ struct ConversationListView: View {
             Button("更多", systemImage: "ellipsis.circle.fill") { moreFor = agent }
                 .tint(.gray)
         }
-        .contextMenu { AgentMenuItems(agent: agent) }
+        .contextMenu { AgentMenuItems(agent: agent, listDetails: details) }
         // Attached to the row, so it pops from the row rather than floating mid-screen.
         .confirmationDialog(agent.displayTitle, isPresented: Binding(get: { moreFor?.key == agent.key }, set: { if !$0 { moreFor = nil } }),
                             titleVisibility: .visible) {
@@ -346,15 +249,17 @@ struct ConversationListView: View {
 
     // MARK: Section headers
 
-    private func isCollapsed(_ section: ListSection) -> Bool {
-        if case .folder(let group) = section.kind { return store.isFolderCollapsed(group.key) }
-        return store.collapsedSections.contains(section.id)
+    @ViewBuilder private func sectionHeader(_ block: ListRenderSection) -> some View {
+        if case .folder(let group) = block.section.kind {
+            AgentFolderHeader(group: group, collapsed: block.isCollapsed)
+        } else if let title = block.title {
+            header(block.section, title: title, collapsed: block.isCollapsed)
+        }
     }
 
-    private func header(_ section: ListSection, title: String) -> some View {
-        let collapsed = store.collapsedSections.contains(section.id)
-        return Button {
-            store.setCollapsed(!collapsed, section: section.id)
+    private func header(_ section: ListSection, title: String, collapsed: Bool) -> some View {
+        Button {
+            withAnimation(.snappy) { store.setCollapsed(!collapsed, section: section.id) }
         } label: {
             HStack(spacing: 6) {
                 if section.kind == .pinned {
@@ -395,9 +300,9 @@ struct ConversationListView: View {
 
     // MARK: Empty states
 
-    @ViewBuilder private func emptyState(isEmpty: Bool) -> some View {
+    @ViewBuilder private func emptyState(isEmpty: Bool, archiveLoaded: Bool) -> some View {
         if isEmpty {
-            if filter == .archived && store.archivedAgents == nil {
+            if filter == .archived && !archiveLoaded {
                 ProgressView()
             } else if !query.isEmpty {
                 ContentUnavailableView.search(text: query)
@@ -462,27 +367,28 @@ struct ConversationListView: View {
         }
     }
 
-    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+    @ToolbarContentBuilder private func toolbar(_ snapshot: ConversationListSnapshot) -> some ToolbarContent {
+        let isFiltering = filter != .all || providerFilter != nil || snapshot.hostFilter != nil
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
                 Picker("筛选", selection: $filter) {
                     ForEach(ListOptions.Filter.allCases) { Label($0.title, systemImage: $0.systemImage).tag($0) }
                 }
                 .pickerStyle(.inline)
-                if store.enabledHosts.count > 1 || hostFilter != nil {
+                if store.enabledHosts.count > 1 || snapshot.hostFilter != nil {
                     hostPicker
                 }
                 // Monocode's "any agent" picker, shown once there is more than one to pick from.
-                if providers.count > 1 || providerFilter != nil {
+                if snapshot.providers.count > 1 || providerFilter != nil {
                     Picker("智能体", selection: $providerFilter) {
                         Label("全部智能体", systemImage: "person.2").tag(String?.none)
-                        ForEach(providers, id: \.self) { id in
+                        ForEach(snapshot.providers, id: \.self) { id in
                             let identity = ModelReference.mark(provider: id)
                             let name = ProviderArt.displayName(for: id)
                             Label {
                                 Text(identity == id.lowercased() ? name : "\(name) (\(id))")
                             } icon: {
-                                ProviderMenuIcon.image(for: filterMark(for: id))
+                                ProviderMenuIcon.image(for: snapshot.providerMarks[id] ?? identity)
                             }
                             .tag(Optional(id))
                         }
@@ -512,10 +418,10 @@ struct ConversationListView: View {
         ToolbarItem(placement: .topBarTrailing) {
             Button("新建对话", systemImage: "square.and.pencil") {
                 // In a project's scope it starts there (its host and project preselected).
-                if let project = scopedProject(scope, in: projects) {
+                if let project = snapshot.scopedProject {
                     router.newConversation = .init(hostID: project.hostID, projectKey: project.projectKey)
                 } else {
-                    router.newConversation = .init(hostID: hostFilter)
+                    router.newConversation = .init(hostID: snapshot.hostFilter)
                 }
             }
             .buttonStyle(.glassProminent)
@@ -524,14 +430,14 @@ struct ConversationListView: View {
 
     /// The drawer's button, leading as Monocode's menu button: its dot says another project has
     /// something waiting or unread.
-    @ToolbarContentBuilder private func projectsButton(projects: [ProjectSummary], scope: String?) -> some ToolbarContent {
+    @ToolbarContentBuilder private func projectsButton(_ snapshot: ConversationListSnapshot) -> some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
             Button {
                 showsProjects = true
             } label: {
-                Image(systemName: scope == nil ? "folder" : "folder.fill")
+                Image(systemName: snapshot.scope == nil ? "folder" : "folder.fill")
                     .overlay(alignment: .topTrailing) {
-                        if scope != nil && projects.contains(where: { $0.id != scope && $0.wantsAttention }) {
+                        if snapshot.hasOtherProjectAttention {
                             UnreadDot().offset(x: 4, y: -3)
                         }
                     }

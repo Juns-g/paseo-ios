@@ -473,6 +473,16 @@ public struct ModelReference: Equatable, Sendable {
         query.isEmpty || ([id, label] + aliases).contains { $0.localizedStandardContains(query) }
     }
 
+    private static let providerNames = [
+        "claude": "Claude", "codex": "Codex", "cursor": "Cursor", "grok": "Grok", "opencode": "OpenCode",
+        "pi": "Pi", "omp": "OMP", "fx": "FX", "hermes": "Hermes", "antigravity": "Antigravity", "devin": "Devin",
+        "gemini": "Gemini", "deepseek": "DeepSeek", "trae": "TRAE", "copilot": "Copilot", "kiro": "Kiro", "minimax": "MiniMax",
+    ]
+
+    package static func providerDisplayName(_ provider: String) -> String {
+        providerNames[mark(provider: provider).lowercased()] ?? (provider.prefix(1).uppercased() + provider.dropFirst())
+    }
+
     public static func mark(provider: String, baseProvider: String? = nil, model: String? = nil, aliases: [String] = []) -> String {
         func family(_ id: String) -> String? {
             let id = id.lowercased()

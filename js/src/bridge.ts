@@ -268,11 +268,14 @@ const workspaceNames = new Map<string, string>();
 function applyWorkspaceName(workspaceId: string, name: unknown) {
   if (typeof name !== "string" || !name.trim() || workspaceNames.get(workspaceId) === name) return;
   workspaceNames.set(workspaceId, name);
+  directoryRun?.workspaceNames.set(workspaceId, name);
   let changed = false;
   for (const [agentId, id] of agentWorkspaces) {
     if (id !== workspaceId) continue;
     const project = projects.get(agentId);
     if (project) projects.set(agentId, { ...project, workspaceName: name });
+    const pending = pendingAgents.get(agentId);
+    if (pending) pendingAgents.set(agentId, { ...pending, workspaceName: name });
     changed = true;
   }
   if (changed) emit({ type: "workspaceName", workspaceId, name });
@@ -391,13 +394,16 @@ interface Timeline {
 
 let client: DaemonClient | null = null;
 let stopStatus: (() => void) | null = null;
-let directory: any = null;
-let directoryRequest = 0;
+type DirectorySubscription = ReturnType<DaemonClient["observeAgents"]>;
+let directory: DirectorySubscription | null = null;
+let pendingDirectory: DirectorySubscription | null = null;
+let directoryVisible = false;
+let directoryStarted = false;
+let directoryRun: DirectoryRun | null = null;
 let connectionGeneration = 0;
 const detailReads = new Map<string, object>();
-const directoryDetails = new Map<string, ReturnType<typeof summarize>>();
 const projects = new Map<string, any>();
-const pendingAgents = new Map<string, object>();
+const pendingAgents = new Map<string, AgentSummary>();
 const removedAgents = new Set<string>();
 let directoryTimer: number | null = null;
 let workspaceDirectory: any = null;
@@ -573,6 +579,12 @@ async function adopt({ slot }: { slot: string }) {
   stopStatus = next.subscribeConnectionStatus((state: any) => {
     if (client !== next) return;
     connectionGeneration++;
+    if (state.status !== "connected") {
+      directoryRun = null;
+      flushDirectory();
+    } else if (pendingDirectory) {
+      directoryRun = new DirectoryRun(connectionGeneration);
+    }
     if (state.status === "connected") emit({ type: "serverInfo", info: describe(next, chosen.transport, null) });
     emit({ type: "connection", status: state.status, error: next.lastError ?? null });
   });
@@ -600,7 +612,10 @@ async function disconnect() {
   if (!current) return {};
   client = null;
   connectionGeneration++;
-  directoryRequest++;
+  directoryRun = null;
+  flushDirectory();
+  directoryVisible = false;
+  directoryStarted = false;
   detailReads.clear();
   stopStatus?.();
   stopStatus = null;
@@ -613,6 +628,8 @@ async function disconnect() {
   providerParents.clear();
   for (const terminalId of [...terminals.keys()]) releases.push(releaseTerminal(terminalId));
   if (directory) releases.push(directory.release());
+  if (pendingDirectory) releases.push(pendingDirectory.release());
+  pendingDirectory = null;
   if (workspaceDirectory) releases.push(workspaceDirectory.release());
   timelines.clear();
   directory = null;
@@ -628,108 +645,150 @@ async function disconnect() {
   directoryTimer = null;
   pendingAgents.clear();
   removedAgents.clear();
-  listing = null;
   await current.close();
   return {};
 }
 
-async function listAgents() {
-  const c = requireClient();
-  const request = ++directoryRequest;
-  listing = null;
-  void directory?.release().catch(() => {});
-  const query = { sort: [{ key: "updated_at", direction: "desc" }], page: { limit: DIRECTORY_PAGE } } as const;
-  const first: any = await c.fetchAgents({ ...query, subscribe: {} } as any);
-  if (client !== c || request !== directoryRequest) {
-    await first.subscription.release();
-    throw new Error("线路已切换");
+type AgentSummary = ReturnType<typeof summarize>;
+
+class DirectoryRun {
+  readonly pages = new Map<string, AgentSummary>();
+  readonly live = new Map<string, AgentSummary | null>();
+  readonly details = new Map<string, AgentSummary>();
+  readonly workspaceNames = new Map<string, string>();
+  started = false;
+
+  constructor(readonly generation: number, readonly canPreview = false) {}
+
+  withWorkspaceName(agent: AgentSummary) {
+    const name = agent.workspaceId ? this.workspaceNames.get(agent.workspaceId) : undefined;
+    return name === undefined ? agent : { ...agent, workspaceName: name };
   }
-  directory = first.subscription;
-  // Start before subscribing: the SDK replays buffered upserts synchronously at subscribe().
-  const published = publishDirectory(c, query, first);
-  let initial = true;
-  directory.subscribe({
-    snapshot: (snapshot: any) => {
-      // Re-snapshot after reconnect: the daemon re-sends the first page; rebuild everything.
-      if (initial || request !== directoryRequest || client !== c) return;
-      void publishDirectory(c, query, snapshot).catch((error) =>
-        native.log("warn", `directory refresh failed: ${safeMessage(error)}`),
-      );
-    },
-    update: (message: any) => {
-      if (message.type !== "agent_update" || request !== directoryRequest || client !== c) return;
-      const p = message.payload;
-      const id = p.kind === "upsert" ? p.agent.id : p.agentId;
-      liveUpdated.add(id);
-      detailReads.delete(id);
-      directoryDetails.delete(id);
-      if (p.kind === "upsert") {
-        if (p.project != null || (p.project === null && serverFeatures(c).projectlessWorkspaces)) projects.set(id, p.project);
-        removedAgents.delete(id);
-        const agent = summarize({ agent: p.agent, project: projects.get(id) });
-        pendingAgents.set(id, agent);
-        if (!p.agent.internal) listing?.set(id, agent);
-      } else {
-        pendingAgents.delete(id);
-        removedAgents.add(id);
-        listing?.delete(id);
-      }
-      directoryTimer ??= setTimeout(flushDirectory, DIRECTORY_FLUSH_MS) as any;
-    },
-  });
-  initial = false;
-  return { count: await published };
 }
 
-/** Agents with a live update since the current listing began; later pages must not overwrite them. */
-const liveUpdated = new Set<string>();
-/** The listing being paged in, with live updates applied; becomes the snapshot once complete. */
-let listing: Map<string, any> | null = null;
-
-/**
- * Emits each page as upserts as it arrives (first paint over a slow relay needs one page),
- * then the complete list as the snapshot. Nothing leaves before that: a first-page snapshot
- * cut the shown (and cached) list to one page whenever paging never finished (the app
- * suspended or the relay dropped mid-way). State travels only on the ordered event channel,
- * so a later live update is never overtaken by an older snapshot.
- */
-async function publishDirectory(c: DaemonClient, query: object, first: any) {
-  if (directoryTimer !== null) clearTimeout(directoryTimer);
-  flushDirectory();
-  liveUpdated.clear();
-  directoryDetails.clear();
-  const mine = new Map<string, any>();
-  listing = mine;
-  const shape = (entries: Entry[]) => {
-    const fresh = entries.filter((e) => !e.agent.internal && !liveUpdated.has(e.agent.id)).map((e) => {
-      const detail = directoryDetails.get(e.agent.id);
-      if (detail) return detail;
-      projects.set(e.agent.id, e.project);
-      return summarize(e);
-    });
-    for (const agent of fresh) mine.set(agent.id, agent);
-    return fresh;
-  };
-  let count = first.entries.length;
-  emit({ type: "agents", reset: false, upserts: shape(first.entries), removals: [] });
-  let page = first;
-  for (let n = 1; n < DIRECTORY_MAX_PAGES && page.pageInfo?.hasMore && page.pageInfo.nextCursor; n++) {
-    page = await c.fetchAgents({ ...query, page: { limit: DIRECTORY_PAGE, cursor: page.pageInfo.nextCursor } } as any);
-    if (client !== c || listing !== mine) return count;
-    count += page.entries.length;
-    emit({ type: "agents", reset: false, upserts: shape(page.entries), removals: [] });
+async function listAgents({ hasVisibleAgents = false } = {}) {
+  const c = requireClient();
+  directoryVisible ||= hasVisibleAgents;
+  directoryRun = new DirectoryRun(connectionGeneration, !directoryStarted && !directoryVisible);
+  directoryStarted = true;
+  void pendingDirectory?.release().catch(() => {});
+  const query = { sort: [{ key: "updated_at", direction: "desc" }], page: { limit: DIRECTORY_PAGE } } as const;
+  // Keep the old subscription until the replacement delivers its first page. Its updates
+  // still reach Swift and overlay the in-flight snapshot. Attach the observer before ready
+  // so bootstrap updates and the two subscriptions are processed in wire order.
+  const next = c.observeAgents(query as any);
+  pendingDirectory = next;
+  let published: Promise<number> | undefined;
+  next.subscribe({
+    snapshot: (snapshot) => {
+      if (client !== c) return;
+      if (pendingDirectory === next) {
+        const old = directory;
+        pendingDirectory = null;
+        directory = next;
+        void old?.release().catch(() => {});
+      } else if (directory !== next || pendingDirectory) {
+        return;
+      }
+      const run = directoryRun?.generation === connectionGeneration && !directoryRun.started
+        ? directoryRun : new DirectoryRun(connectionGeneration);
+      run.started = true;
+      directoryRun = run;
+      // Allow synchronous bootstrap updates to reach the run before preview/final delivery.
+      published = Promise.resolve().then(() => publishDirectory(c, query, snapshot, run));
+      void published.catch((error) => native.log("warn", `directory refresh failed: ${safeMessage(error)}`));
+    },
+    update: (message) => {
+      if (message.type === "agent_update" && client === c && directory === next) {
+        updateDirectory(c, message.payload);
+      }
+    },
+  });
+  try {
+    await next.ready;
+    if (!published || directory !== next || client !== c) throw new Error("线路已切换");
+    return { count: await published };
+  } catch (error) {
+    if (pendingDirectory === next) {
+      pendingDirectory = null;
+      directoryRun = null;
+    }
+    throw error;
   }
-  // A newer listing (re-snapshot) took over: its own snapshot follows.
-  if (listing !== mine) return count;
-  listing = null;
-  directoryDetails.clear();
-  emit({ type: "agents", reset: true, upserts: [...mine.values()], removals: [] });
-  return count;
+}
+
+function updateDirectory(c: DaemonClient, p: any) {
+  const id = p.kind === "upsert" ? p.agent.id : p.agentId;
+  detailReads.delete(id);
+  directoryRun?.details.delete(id);
+  if (p.kind === "upsert" && !p.agent.internal) {
+    if (p.project != null || (p.project === null && serverFeatures(c).projectlessWorkspaces)) projects.set(id, p.project);
+    queueDirectoryAgent(summarize({ agent: p.agent, project: projects.get(id) }));
+  } else {
+    pendingAgents.delete(id);
+    removedAgents.add(id);
+    directoryRun?.live.set(id, null);
+    directoryTimer ??= setTimeout(flushDirectory, DIRECTORY_FLUSH_MS) as any;
+  }
+}
+
+function queueDirectoryAgent(agent: AgentSummary) {
+  removedAgents.delete(agent.id);
+  pendingAgents.set(agent.id, agent);
+  directoryRun?.live.set(agent.id, agent);
+  directoryTimer ??= setTimeout(flushDirectory, DIRECTORY_FLUSH_MS) as any;
+}
+
+async function publishDirectory(c: DaemonClient, query: object, first: any, run: DirectoryRun) {
+  const current = () => client === c && directoryRun === run && run.generation === connectionGeneration;
+  const take = (entries: Entry[]) => {
+    const preview: AgentSummary[] = [];
+    for (const entry of entries) {
+      const id = entry.agent.id;
+      if (entry.agent.internal || run.pages.has(id)) continue;
+      const detail = run.details.get(id);
+      // Never run summarize's bookkeeping on an older value after a live event or exact read.
+      if (!run.live.has(id) && !detail) projects.set(id, entry.project);
+      const agent = run.live.has(id) ? run.live.get(id)! : detail ?? summarize(entry);
+      if (agent) {
+        run.pages.set(id, agent);
+        if (run.canPreview && !directoryVisible && !agent.archivedAt) preview.push(run.withWorkspaceName(agent));
+      }
+    }
+    if (!directoryVisible && preview.length) {
+      directoryVisible = true;
+      emit({ type: "agents", reset: false, upserts: preview, removals: [] });
+    }
+  };
+  let count = 0;
+  let page = first;
+  try {
+    for (let n = 0; n < DIRECTORY_MAX_PAGES && current(); n++) {
+      count += page.entries.length;
+      take(page.entries);
+      if (n + 1 === DIRECTORY_MAX_PAGES || !page.pageInfo?.hasMore || !page.pageInfo.nextCursor) break;
+      page = await c.fetchAgents({ ...query, page: { limit: DIRECTORY_PAGE, cursor: page.pageInfo.nextCursor } } as any);
+    }
+    if (!current()) return count;
+    // Keep wire order for paged IDs. Live-only IDs follow in their arrival order.
+    for (const [id, agent] of run.live) {
+      if (agent) run.pages.set(id, agent);
+      else run.pages.delete(id);
+    }
+    flushDirectory();
+    directoryVisible = true;
+    emit({ type: "agents", reset: true, upserts: [...run.pages.values()].map(a => run.withWorkspaceName(a)), removals: [] });
+    return count;
+  } finally {
+    if (directoryRun === run) directoryRun = null;
+  }
 }
 
 function flushDirectory() {
+  if (directoryTimer !== null) clearTimeout(directoryTimer);
   directoryTimer = null;
   if (!pendingAgents.size && !removedAgents.size) return;
+  if ([...pendingAgents.values()].some(agent => !agent.archivedAt)) directoryVisible = true;
   emit({ type: "agents", reset: false, upserts: [...pendingAgents.values()], removals: [...removedAgents] });
   pendingAgents.clear();
   removedAgents.clear();
@@ -939,9 +998,10 @@ async function getAgentDetail({ agentId }: { agentId: string }) {
     projects.set(agentId, entry.project);
     const agent = summarize(entry);
     // Protect a newer exact read from a page still in flight.
-    if (listing) {
-      directoryDetails.set(agentId, agent);
-      if (listing.has(agentId)) listing.set(agentId, agent);
+    if (directoryRun) {
+      directoryRun.details.set(agentId, agent);
+      if (directoryRun.pages.has(agentId)) directoryRun.pages.set(agentId, agent);
+      if (directoryRun.live.get(agentId)) directoryRun.live.set(agentId, agent);
     }
     if (pendingAgents.has(agentId)) pendingAgents.set(agentId, agent);
     emit({ type: "agentDetail", agent });
@@ -1698,8 +1758,7 @@ async function createConversation(args: {
       applyWorkspaceName(w.id, w.name);
       if (!agentWorkspaces.has(result.agent.id)) {
         projects.set(result.agent.id, null);
-        pendingAgents.set(result.agent.id, summarize({ agent: result.agent, project: null }));
-        directoryTimer ??= setTimeout(flushDirectory, DIRECTORY_FLUSH_MS) as any;
+        queueDirectoryAgent(summarize({ agent: result.agent, project: null }));
       }
     }
   }

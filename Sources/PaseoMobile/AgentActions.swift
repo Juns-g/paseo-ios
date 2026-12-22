@@ -69,18 +69,19 @@ final class AgentActions {
 /// Menu items for a conversation; used in context menus and the conversation header.
 struct AgentMenuItems: View {
     let agent: AgentSummary
+    var listDetails: ListRowDetails? = nil
     @Environment(AppStore.self) private var store
     @Environment(AgentActions.self) private var actions
 
     var body: some View {
         Section {
-            if store.canPin(agent), agent.workspaceId != nil, !agent.isArchived {
-                let pinned = store.isPinned(agent)
+            if (listDetails?.canPin ?? store.canPin(agent)), agent.workspaceId != nil, !agent.isArchived {
+                let pinned = listDetails?.isPinned ?? store.isPinned(agent)
                 Button(pinned ? "取消置顶" : "置顶", systemImage: pinned ? "pin.slash" : "pin") { actions.togglePinned(agent) }
             }
             if agent.isUnread {
                 Button("标为已读", systemImage: "envelope.open") { actions.toggleRead(agent) }
-            } else if store.canMarkUnread(agent) {
+            } else if listDetails?.canMarkUnread ?? store.canMarkUnread(agent) {
                 Button("标为未读", systemImage: "envelope.badge") { actions.toggleRead(agent) }
             }
         }

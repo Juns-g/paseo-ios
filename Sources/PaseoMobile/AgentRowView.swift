@@ -3,8 +3,9 @@ import PaseoCore
 import SwiftUI
 
 /// What a row needs besides the agent, decided once per list.
-struct AgentRowContext {
+struct AgentRowContext: Equatable {
     var now: Date
+    var providerMark: String
     /// Pinned, shown outside the pinned section (as under a status or "all" grouping filter).
     var showsPin: Bool
     /// The row sits in a section that does not already name its project.
@@ -84,15 +85,14 @@ enum AgentCue {
 /// (and project) — or what the agent waits for — with the model. A leading
 /// emoji is the title's first glyph, as in ChatGPT's and Claude's sidebars, so every row's title,
 /// meta line and separator share one leading edge.
-struct AgentRow: View {
-    @Environment(AppStore.self) private var store
+struct AgentRow: View, Equatable {
     let agent: AgentSummary
     let context: AgentRowContext
 
     var body: some View {
         let cue = AgentCue(agent)
         HStack(spacing: RowMetrics.iconSpacing) {
-            ProviderMark(provider: agent.providerMark(in: store), size: 20)
+            ProviderMark(provider: context.providerMark, size: 20)
                 .frame(width: RowMetrics.iconWidth, height: RowMetrics.iconWidth)
             VStack(alignment: .leading, spacing: RowMetrics.lineSpacing) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -127,15 +127,14 @@ struct AgentRow: View {
 }
 
 /// Monocode's drawer row: provider mark, title, compact age and a trailing cue while it works.
-struct CompactAgentRow: View {
-    @Environment(AppStore.self) private var store
+struct CompactAgentRow: View, Equatable {
     let agent: AgentSummary
     let context: AgentRowContext
 
     var body: some View {
         let cue = AgentCue(agent)
         HStack(spacing: RowMetrics.iconSpacing) {
-            AgentMark(provider: agent.providerMark(in: store), cue: cue)
+            AgentMark(provider: context.providerMark, cue: cue)
             Text(agent.displayTitle)
                 .font(.system(size: 17, weight: cue == .unread ? .semibold : .regular))
                 .lineLimit(1)

@@ -125,7 +125,12 @@ public final class PaseoBridge: @unchecked Sendable {
     /// `.agents(reset: true, …)` event, ordered with later updates. Returns the count.
     @discardableResult
     public func listAgents() async throws -> Int {
-        let reply: CountReply = try await request("listAgents", [String: String]())
+        try await listAgents(hasVisibleAgents: false)
+    }
+
+    @discardableResult
+    func listAgents(hasVisibleAgents: Bool) async throws -> Int {
+        let reply: CountReply = try await request("listAgents", ["hasVisibleAgents": hasVisibleAgents])
         return reply.count
     }
 

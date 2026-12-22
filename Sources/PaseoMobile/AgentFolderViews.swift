@@ -34,11 +34,11 @@ struct AgentFolderMenuItems: View {
 
 struct AgentFolderHeader: View {
     let group: AgentFolderGroup
+    let collapsed: Bool
     @Environment(AppStore.self) private var store
     @Environment(AgentActions.self) private var actions
 
     var body: some View {
-        let collapsed = store.isFolderCollapsed(group.key)
         Button {
             withAnimation(.snappy) { store.setFolderCollapsed(!collapsed, group.key) }
         } label: {

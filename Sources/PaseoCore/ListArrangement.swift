@@ -73,6 +73,17 @@ public struct ListSection: Identifiable, Equatable, Sendable {
     public var projectRowCount: Int? = nil
 }
 
+package struct ListRenderSection: Identifiable {
+    package enum Header: Equatable { case none, row, section }
+
+    package let section: ListSection
+    package let title: String?
+    package let header: Header
+    package let isCollapsed: Bool
+    package let agents: ArraySlice<AgentSummary>
+    package var id: String { section.id }
+}
+
 public enum ListArrangement {
     /// Pinned conversations (their workspace is pinned) come first and leave their usual
     /// section. Every section, pinned included, follows the chosen sort, so times read in
@@ -82,6 +93,13 @@ public enum ListArrangement {
     /// `family`), so counts are of top-level rows.
     public static func sections(_ agents: some Collection<AgentSummary>, pinnedAt: [String: Double], options: ListOptions,
                                 folderSource: [AgentSummary]? = nil) -> [ListSection] {
+        let showsFolders = options.grouping != .status || options.project != nil
+        let folders = showsFolders ? AgentFolderGroup.resolve(folderSource ?? Array(agents)) : [:]
+        return arrange(agents, pinnedAt: pinnedAt, options: options, folders: folders).sections
+    }
+
+    static func arrange(_ agents: some Collection<AgentSummary>, pinnedAt: [String: Double], options: ListOptions,
+                        folders: [AgentFolderKey: AgentFolderGroup]) -> (sections: [ListSection], family: SubAgentFamily) {
         let query = options.query.trimmingCharacters(in: .whitespaces)
         let listed = agents.filter { isListed($0, options) }
         let family = family(of: listed, options: options)
@@ -101,7 +119,6 @@ public enum ListArrangement {
         }
         var ordered = sorted.filter { !isPinned($0) }
         let showsFolders = options.grouping != .status || options.project != nil
-        let folders = showsFolders ? AgentFolderGroup.resolve(folderSource ?? Array(agents)) : [:]
 
         func folderSections(_ candidates: [AgentSummary], parent: String? = nil) -> [ListSection] {
             var keys: [AgentFolderKey] = []
@@ -147,7 +164,10 @@ public enum ListArrangement {
             let groups = Dictionary(grouping: sorted.filter { !isPinned($0) || $0.folderKey.flatMap { folders[$0] } != nil },
                                     by: \.scopedProjectKey)
             if options.sort == .name {
-                keys.sort { groups[$0]![0].projectName.localizedStandardCompare(groups[$1]![0].projectName) == .orderedAscending }
+                keys.sort { lhs, rhs in
+                    let comparison = groups[lhs]![0].projectName.localizedStandardCompare(groups[rhs]![0].projectName)
+                    return comparison == .orderedSame ? lhs < rhs : comparison == .orderedAscending
+                }
             }
             for key in keys {
                 let members = groups[key]!
@@ -168,7 +188,7 @@ public enum ListArrangement {
                 }
             }
         }
-        return sections
+        return (sections, family)
     }
 
     /// Who holds whom among the conversations a list shows, for its rows' roll-ups. The plain list (no
@@ -221,6 +241,27 @@ public enum ListArrangement {
         }
     }
 
+    /// Translate logical sections into list rows and native sections. A title with no visible
+    /// members is a regular control row, so the plain list never pins an empty section.
+    package static func renderPlan(_ sections: [ListSection], collapsed: Set<String>,
+                                   collapsedFolders: [UUID: Set<String>], pinnedLimit: Int?) -> [ListRenderSection] {
+        sections.enumerated().compactMap { index, section in
+            if let parent = section.parentSectionID, collapsed.contains(parent) { return nil }
+            let isCollapsed: Bool
+            if case .folder(let group) = section.kind {
+                isCollapsed = group.key.hostID.flatMap { collapsedFolders[$0]?.contains(section.id) } ?? false
+            } else {
+                isCollapsed = collapsed.contains(section.id)
+            }
+            let title = headerTitle(at: index, in: sections)
+            let agents = isCollapsed ? section.agents.prefix(0) :
+                section.agents.prefix(section.kind == .pinned ? pinnedLimit ?? section.agents.count : section.agents.count)
+            guard !agents.isEmpty || title != nil else { return nil }
+            let placement: ListRenderSection.Header = title == nil ? .none : (agents.isEmpty ? .row : .section)
+            return ListRenderSection(section: section, title: title, header: placement, isCollapsed: isCollapsed, agents: agents)
+        }
+    }
+
     /// Most urgent first, the order of the official app's status view.
     public static let statusOrder: [StatusBucket] = [.needsInput, .failed, .running, .attention, .done]
 
@@ -258,19 +299,30 @@ public enum ListArrangement {
         for section in fresh { for agent in section.agents { latest[agent.key] = agent } }
         let heldKeys = Set(held.flatMap { $0.agents.map(\.key) })
         let latestSections = Dictionary(uniqueKeysWithValues: fresh.map { ($0.id, $0) })
-        var result = held.compactMap { section -> ListSection? in
+        let kept = held.map { section in
             var kept = latestSections[section.id] ?? section
             kept.agents = section.agents.compactMap { latest[$0.key] }
-            return kept.agents.isEmpty && latestSections[section.id]?.agents.isEmpty != true ? nil : kept
+            // The project may have become a loose-only section in fresh while a held dialog
+            // still anchors its rows under the old folder. Keep the project's control reachable.
+            if let anchor = section.projectAnchor, kept.projectAnchor == nil {
+                kept.projectAnchor = anchor
+                kept.projectRowCount = latestSections[section.id]?.agents.count ?? section.projectRowCount
+            }
+            return kept
         }
+        let parents = Set(kept.filter { !$0.agents.isEmpty }.compactMap(\.parentSectionID))
+        var result = kept.filter { section in
+            !section.agents.isEmpty || latestSections[section.id]?.agents.isEmpty == true || parents.contains(section.id)
+        }
+        var indices = Dictionary(uniqueKeysWithValues: result.enumerated().map { ($1.id, $0) })
         for section in fresh {
             let arrived = section.agents.filter { !heldKeys.contains($0.key) }
-            guard !arrived.isEmpty || (section.agents.isEmpty && !result.contains(where: { $0.id == section.id })) else { continue }
-            if let index = result.firstIndex(where: { $0.id == section.id }) {
+            if let index = indices[section.id] {
                 result[index].agents += arrived
-            } else {
+            } else if !arrived.isEmpty || section.agents.isEmpty {
                 var added = section
                 added.agents = arrived
+                indices[section.id] = result.count
                 result.append(added)
             }
         }
@@ -280,15 +332,19 @@ public enum ListArrangement {
     private static func comparator(_ sort: ListOptions.Sort) -> (AgentSummary, AgentSummary) -> Bool {
         switch sort {
         case .activity:
-            return { $0.updatedAt > $1.updatedAt }
+            return { lhs, rhs in lhs.updatedAt == rhs.updatedAt ? lhs.key < rhs.key : lhs.updatedAt > rhs.updatedAt }
         case .created:
-            return { $0.createdAt > $1.createdAt }
+            return { lhs, rhs in lhs.createdAt == rhs.createdAt ? lhs.key < rhs.key : lhs.createdAt > rhs.createdAt }
         case .name:
-            return { $0.displayTitle.localizedStandardCompare($1.displayTitle) == .orderedAscending }
+            return { lhs, rhs in
+                let comparison = lhs.displayTitle.localizedStandardCompare(rhs.displayTitle)
+                return comparison == .orderedSame ? lhs.key < rhs.key : comparison == .orderedAscending
+            }
         case .status:
             let rank = Dictionary(uniqueKeysWithValues: statusOrder.enumerated().map { ($1, $0) })
             return { lhs, rhs in
-                rank[lhs.bucket]! != rank[rhs.bucket]! ? rank[lhs.bucket]! < rank[rhs.bucket]! : lhs.updatedAt > rhs.updatedAt
+                if lhs.bucket != rhs.bucket { return rank[lhs.bucket]! < rank[rhs.bucket]! }
+                return lhs.updatedAt == rhs.updatedAt ? lhs.key < rhs.key : lhs.updatedAt > rhs.updatedAt
             }
         }
     }
