@@ -25,6 +25,9 @@ public final class HostSession {
     public private(set) var serverQueues: [String: ServerQueue] = [:]
     /// Live, unarchived agents, stamped with this host's id.
     public private(set) var agents: [String: AgentSummary] = [:]
+    /// Exact-ID detail for open conversations outside the loaded directory pages.
+    private(set) var agentDetails: [String: AgentSummary] = [:]
+    private var folderWriteInProgress = false
     /// workspaceId → pinnedAt (ms) for pinned workspaces.
     public private(set) var pinnedAt: [String: Double] = [:]
     /// Archived agents, fetched on demand; nil until loaded.
@@ -202,6 +205,10 @@ public final class HostSession {
         do {
             try await bridge.listAgents()
             if archived != nil { await loadArchived() }
+            if !pinnedAt.isEmpty { await loadPinnedAgents(bridge) }
+            if server?.supportsFolders == true {
+                for agentId in openAgents { try? await bridge.getAgentDetail(agentId) }
+            }
         } catch {
             connection = .disconnected(error.localizedDescription)
         }
@@ -382,6 +389,9 @@ public final class HostSession {
         do {
             try await bridge.listAgents()
             for agentId in openAgents {
+                if info.supportsFolders || agents[agentId] == nil {
+                    Task { try? await bridge.getAgentDetail(agentId) }
+                }
                 try? await bridge.watchProviderChildren(agentId)
                 try? await bridge.watchQueue(agentId)
                 _ = try? await bridge.openTimeline(agentId: agentId)
@@ -534,7 +544,12 @@ public final class HostSession {
                 failoverTask?.cancel()
                 // The SDK resubscribes on its own socket reconnect; attaching again makes sure the
                 // screen is restored even when that resubscribe was refused.
-                if wasDown { for terminal in terminalConnections.values { Task { await attach(terminal) } } }
+                if wasDown {
+                    for terminal in terminalConnections.values { Task { await attach(terminal) } }
+                    for agentId in openAgents where server?.supportsFolders == true || agents[agentId] == nil {
+                        Task { try? await connectedBridge().getAgentDetail(agentId) }
+                    }
+                }
             case "disconnected":
                 connection = .disconnected(error)
                 agentsAreLive = false
@@ -562,8 +577,27 @@ public final class HostSession {
                     }
                 }
             }
+        case .agentDetail(let incoming):
+            let agent = stamped(incoming)
+            if openAgents.contains(agent.id) { agentDetails[agent.id] = agent }
+            if var live = agents[agent.id] {
+                live.folder = agent.folder
+                live.folderProject = agent.folderProject
+                agents[agent.id] = live
+                scheduleAgentsSave()
+            }
+            if let index = archived?.firstIndex(where: { $0.id == agent.id }) {
+                archived?[index].folder = agent.folder
+                archived?[index].folderProject = agent.folderProject
+            }
+            if pinnedArchived[agent.id] != nil {
+                pinnedArchived[agent.id]?.folder = agent.folder
+                pinnedArchived[agent.id]?.folderProject = agent.folderProject
+            }
         case .agents(let reset, let upserts, let removals):
             var pruned = false
+            for agent in upserts where openAgents.contains(agent.id) { agentDetails[agent.id] = stamped(agent) }
+            for id in removals { agentDetails[id] = nil }
             for agent in upserts where seen.prune(agent) { pruned = true }
             var removed = removals
             // The first page arrives as upserts; the complete list follows as the reset.
@@ -655,12 +689,14 @@ public final class HostSession {
         let agent = stamped(agent)
         if agent.isArchived {
             agents[agent.id] = nil
+            if pinnedArchived[agent.id] != nil { pinnedArchived[agent.id] = agent }
             if archived != nil {
                 archived!.removeAll { $0.id == agent.id }
                 archived!.insert(agent, at: 0)
             }
         } else {
             agents[agent.id] = agent
+            pinnedArchived[agent.id] = nil
             archived?.removeAll { $0.id == agent.id }
         }
     }
@@ -746,6 +782,9 @@ public final class HostSession {
         // While disconnected, connect() opens it once the socket is back.
         guard connection == .connected, let bridge = try? await bridgeReady?.value else { return }
         openStartedAt[agentId] = .now
+        if server?.supportsFolders == true || agents[agentId] == nil {
+            Task { try? await bridge.getAgentDetail(agentId) }
+        }
         try? await bridge.watchProviderChildren(agentId)
         try? await bridge.watchQueue(agentId)
         guard openAgents.contains(agentId) else { return }
@@ -763,6 +802,7 @@ public final class HostSession {
 
     public func close(_ agentId: String) {
         openAgents.remove(agentId)
+        agentDetails[agentId] = nil
         serverQueues[agentId] = nil
         providerChildren[agentId] = nil
         providerParentRevisions[agentId] = nil
@@ -954,6 +994,105 @@ public final class HostSession {
 
     /// Renames what the list shows: the workspace title (shared by the workspace's
     /// conversations), or the agent's own title when it has no workspace.
+    var canWriteFolders: Bool {
+        AgentFolderAccess.canWrite(supported: server?.supportsFolders == true,
+                                   writable: context.allowsMutations() && server?.folderWriteAllowed != false,
+                                   connected: connection == .connected && !stopped && !replacingClient && activeRouteID != nil)
+    }
+
+    private func folderBridge() async throws -> PaseoBridge {
+        let bridge = try await mutatingBridge("folders")
+        guard canWriteFolders else { throw BridgeError.runtime("主机当前无法修改文件夹") }
+        return bridge
+    }
+
+    private func readFolderProject(_ project: AgentFolderProject, on bridge: PaseoBridge) async throws -> AgentFolderInventory {
+        let result = try await bridge.folderAgents(in: project, writable: context.allowsMutations())
+        return AgentFolderInventory(generation: result.generation, agents: result.agents.map(stamped))
+    }
+
+    func folderChoices(for agent: AgentSummary) async throws -> [AgentFolderGroup] {
+        guard agent.hostID == id, let project = agent.folderProject else { throw BridgeError.runtime("会话所属项目不可用") }
+        let bridge = try await folderBridge()
+        let inventory = try await readFolderProject(project, on: bridge)
+        guard inventory.agents.contains(where: { $0.id == agent.id }) else { throw BridgeError.runtime("会话已离开此项目") }
+        return AgentFolderGroup.resolve(inventory.agents).values.sorted {
+            let order = $0.folder.name.localizedStandardCompare($1.folder.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
+    }
+
+    func move(_ agent: AgentSummary, to destination: AgentFolderDestination) async throws {
+        guard agent.hostID == id, let project = agent.folderProject else { throw BridgeError.runtime("会话所属项目不可用") }
+        guard !folderWriteInProgress else { throw BridgeError.runtime("正在更新这台主机的文件夹") }
+        folderWriteInProgress = true
+        defer { folderWriteInProgress = false }
+
+        let bridge = try await folderBridge()
+        let inventory = try await readFolderProject(project, on: bridge)
+        guard let current = inventory.agents.first(where: { $0.id == agent.id && $0.folderProject == project }) else {
+            throw BridgeError.runtime("会话已离开此项目")
+        }
+        let value: AgentFolder?
+        switch destination {
+        case .existing(let key):
+            guard key.hostID == id, key.project == project,
+                  let folder = AgentFolderGroup.resolve(inventory.agents)[key]?.folder else {
+                throw BridgeError.runtime("文件夹已离开此项目")
+            }
+            if current.folderKey == key { return }
+            // Copy the winning presentation and its timestamp when joining an existing folder.
+            value = folder
+        case .new(let name):
+            guard let folder = AgentFolder(id: UUID().uuidString, name: name, updatedAt: folderTime()) else {
+                throw BridgeError.runtime("文件夹名称无效")
+            }
+            value = folder
+        case .loose:
+            guard current.folderKey == agent.folderKey else { throw BridgeError.runtime("会话的文件夹已更改") }
+            if current.folder == nil { return }
+            value = nil
+        }
+        guard canWriteFolders else { throw BridgeError.runtime("主机当前无法修改文件夹") }
+        try await bridge.setAgentFolder(value, agentId: current.id, scope: project, expectedFolderID: current.folder?.id,
+                                        generation: inventory.generation, writable: context.allowsMutations()).check()
+    }
+
+    func editFolder(_ key: AgentFolderKey, _ edit: AgentFolderEdit) async throws {
+        guard key.hostID == id else { throw BridgeError.runtime("文件夹所属主机不可用") }
+        guard !folderWriteInProgress else { throw BridgeError.runtime("正在更新这台主机的文件夹") }
+        folderWriteInProgress = true
+        defer { folderWriteInProgress = false }
+
+        let bridge = try await folderBridge()
+        let inventory = try await readFolderProject(key.project, on: bridge)
+        guard let current = AgentFolderGroup.resolve(inventory.agents)[key]?.folder else {
+            throw BridgeError.runtime("文件夹已不存在")
+        }
+        let value: AgentFolder?
+        switch edit {
+        case .disband:
+            value = nil
+        case .rename(let name):
+            guard let folder = AgentFolder(id: current.id, name: name, colorIndex: current.colorIndex,
+                                           customColor: current.customColor, updatedAt: folderTime()) else {
+                throw BridgeError.runtime("文件夹名称无效")
+            }
+            value = folder
+        case .color(let index):
+            guard let folder = AgentFolder(id: current.id, name: current.name, colorIndex: index, updatedAt: folderTime()) else {
+                throw BridgeError.runtime("文件夹颜色无效")
+            }
+            value = folder
+        }
+        guard canWriteFolders else { throw BridgeError.runtime("主机当前无法修改文件夹") }
+        let targets = AgentFolderGroup.targets(for: key, in: inventory.agents)
+        try await bridge.setAgentFolders(value, agentIds: targets, scope: key.project, expectedFolderID: key.folderID,
+                                         generation: inventory.generation, writable: context.allowsMutations()).check()
+    }
+
+    private func folderTime() -> Double { (Date().timeIntervalSince1970 * 1000).rounded(.down) }
+
     func rename(_ agent: AgentSummary, to name: String) async throws {
         let bridge = try await mutatingBridge()
         // A sub-agent shares its parent's workspace and shows its own title, so that is what changes.

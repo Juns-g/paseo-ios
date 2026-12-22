@@ -286,10 +286,10 @@ struct NewConversationView: View {
             }
             .font(.footnote)
         } else if let provider {
-            Text(settingsSummary(provider))
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            HStack(spacing: 6) {
+                ProviderMark(provider: ModelReference.mark(provider: provider.id, baseProvider: provider.baseProvider, model: modelID), size: 15)
+                Text(settingsSummary(provider)).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+            }
         }
     }
 
@@ -307,7 +307,11 @@ struct NewConversationView: View {
         } else {
             Menu {
                 Picker("提供方", selection: custom(\.providerID, set: { chooseProvider($0) })) {
-                    ForEach(usableProviders) { Text($0.label).tag($0.id) }
+                    ForEach(usableProviders) { option in
+                        let mark = ModelReference.mark(provider: option.id, baseProvider: option.baseProvider)
+                        Label { Text(option.label) } icon: { ProviderMenuIcon.image(for: mark) }
+                            .tag(option.id)
+                    }
                 }
             } label: {
                 Label("提供方：\(provider?.label ?? "未选择")", systemImage: "server.rack")

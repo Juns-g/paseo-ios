@@ -306,6 +306,9 @@ public struct AgentSummary: Codable, Hashable, Sendable, Identifiable {
     /// What the provider can rewind: "conversation", "files", "both" (empty or nil: no rewind).
     public var rewindModes: [String]? = nil
 
+    @DecodedAgentFolder public var folder: AgentFolder? = nil
+    public var folderProject: AgentFolderProject? = nil
+
     /// Opening, sending and every action go to this conversation's own host.
     public var ref: AgentRef? { hostID.map { AgentRef(hostID: $0, agentId: id) } }
 
@@ -422,8 +425,18 @@ public struct ServerInfo: Codable, Equatable, Sendable {
     public var hasServerQueue: Bool?
     public var canEnqueue: Bool?
     public var canProviderChildren: Bool?
+    private var folderSupport: Bool? = nil
+    public var supportsFolders: Bool { folderSupport == true }
+    var folderWriteAllowed: Bool? = nil
     /// How long this route took to connect (attempts and probes; nil once adopted).
     public var connectMs: Int?
+
+    private enum CodingKeys: String, CodingKey {
+        case serverId, version, transport, sdkVersion, endpoint, deviceAuthenticated
+        case canPin, canMarkUnread, canWorkspaces, canStandalone, hasServerQueue, canEnqueue, canProviderChildren, connectMs
+        case folderSupport = "supportsFolders"
+        case folderWriteAllowed
+    }
 }
 
 // MARK: - New conversation
@@ -522,6 +535,7 @@ public struct OlderPage: Codable, Sendable {
 public enum BridgeEvent: Decodable, Sendable {
     case connection(status: String, error: String?)
     case serverInfo(ServerInfo)
+    case agentDetail(AgentSummary)
     case agents(reset: Bool, upserts: [AgentSummary], removals: [String])
     case timeline(agentId: String, epoch: String, reset: Bool, rows: [TimelineRow], hasOlder: Bool?)
     case providerChildren(parentId: String, list: ProviderChildren)
@@ -534,7 +548,7 @@ public enum BridgeEvent: Decodable, Sendable {
     case workspaceName(workspaceId: String, name: String)
 
     private enum Key: String, CodingKey {
-        case type, status, error, reset, queue, info, parentId, childId, children, loading, upserts, removals, agentId, epoch, rows, hasOlder, pins, workspaceId, name
+        case type, status, error, reset, queue, info, agent, parentId, childId, children, loading, upserts, removals, agentId, epoch, rows, hasOlder, pins, workspaceId, name
     }
 
     public init(from decoder: Decoder) throws {
@@ -545,6 +559,8 @@ public enum BridgeEvent: Decodable, Sendable {
                                error: try c.decodeIfPresent(String.self, forKey: .error))
         case "serverInfo":
             self = .serverInfo(try c.decode(ServerInfo.self, forKey: .info))
+        case "agentDetail":
+            self = .agentDetail(try c.decode(AgentSummary.self, forKey: .agent))
         case "agents":
             self = .agents(reset: try c.decode(Bool.self, forKey: .reset),
                            upserts: try c.decode([AgentSummary].self, forKey: .upserts),

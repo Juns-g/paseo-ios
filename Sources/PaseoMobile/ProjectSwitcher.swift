@@ -8,10 +8,15 @@ extension ProjectColor {
     /// A project's colour from the desktop palette, keyed by the host's own project key.
     static func color(for projectKey: String) -> Color {
         let hsl = palette[index(for: projectKey)]
-        // HSL to HSB.
-        let value = hsl.lightness + hsl.saturation * min(hsl.lightness, 1 - hsl.lightness)
-        let saturation = value == 0 ? 0 : 2 * (1 - hsl.lightness / value)
-        return Color(hue: hsl.hue / 360, saturation: saturation, brightness: value)
+        return Color(hueDegrees: hsl.hue, saturation: hsl.saturation, lightness: hsl.lightness)
+    }
+}
+
+extension Color {
+    init(hueDegrees: Double, saturation: Double, lightness: Double) {
+        let value = lightness + saturation * min(lightness, 1 - lightness)
+        let brightnessSaturation = value == 0 ? 0 : 2 * (1 - lightness / value)
+        self.init(hue: hueDegrees / 360, saturation: brightnessSaturation, brightness: value)
     }
 }
 

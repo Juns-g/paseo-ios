@@ -32,6 +32,16 @@ Miguel de Icaza and the xterm.js authors; licence text below), which draws the t
 manifest also resolves `swift-png`, `h` and `swift-argument-parser`; they are not linked into the iOS app
 (SwiftTerm uses them only on other platforms and for its command-line tools).
 
+### Folder palette and provider mark artwork
+
+The nine folder tints follow Monocode's `crates/monocode-gpui/src/shell/session_groups.rs`
+under the Monocode MIT license below.
+
+Gemini and TRAE paths are adapted from Paseo's `packages/app/src/assets/acp-provider-icons.ts`
+at `b24fc900` under the Paseo Apache-2.0 license below. The Gemini arcs were converted to
+cubic Bézier segments for the native vector renderer. TRAE uses the native renderer's fill rules.
+The DeepSeek whale silhouette is an original vector drawn for this project.
+
 ### Bundled JavaScript (`Sources/PaseoCore/Resources/paseo-bridge.js`)
 
 `paseo-bridge.js` is built from `js/` by esbuild (minified, legal comments retained) and checked in. It contains:

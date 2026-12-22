@@ -53,6 +53,8 @@ public struct ListSection: Identifiable, Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case pinned
         case project(key: String)
+        case projectLoose
+        case folder(AgentFolderGroup)
         case status(StatusBucket)
         /// Running or waiting for the user (`.live` grouping).
         case live
@@ -65,6 +67,10 @@ public struct ListSection: Identifiable, Equatable, Sendable {
     public var kind: Kind
     public var title: String
     public var agents: [AgentSummary]
+    public var parentSectionID: String? = nil
+    /// Project headers can precede folder sections and therefore have no rows of their own.
+    public var projectAnchor: AgentSummary? = nil
+    public var projectRowCount: Int? = nil
 }
 
 public enum ListArrangement {
@@ -74,7 +80,8 @@ public enum ListArrangement {
     /// one list; `pinnedAt` is keyed by `AgentSummary.pinKey` (the host-scoped workspace id).
     /// Sub-agents fold under their parent, and a workspace's conversations under its newest (see
     /// `family`), so counts are of top-level rows.
-    public static func sections(_ agents: some Collection<AgentSummary>, pinnedAt: [String: Double], options: ListOptions) -> [ListSection] {
+    public static func sections(_ agents: some Collection<AgentSummary>, pinnedAt: [String: Double], options: ListOptions,
+                                folderSource: [AgentSummary]? = nil) -> [ListSection] {
         let query = options.query.trimmingCharacters(in: .whitespaces)
         let listed = agents.filter { isListed($0, options) }
         let family = family(of: listed, options: options)
@@ -84,14 +91,38 @@ public enum ListArrangement {
                 && (!folds(options) || family.holder(of: agent) == nil)
         }
         var sections: [ListSection] = []
-        var ordered = visible.sorted(by: comparator(options.sort))
-        if options.filter != .archived {
-            let isPinned = { (agent: AgentSummary) in agent.pinKey.map { pinnedAt[$0] != nil } ?? false }
-            let pinned = ordered.filter(isPinned)
-            if !pinned.isEmpty {
-                sections.append(ListSection(id: "pinned", kind: .pinned, title: "置顶", agents: pinned))
-                ordered.removeAll(where: isPinned)
+        let sorted = visible.sorted(by: comparator(options.sort))
+        let isPinned = { (agent: AgentSummary) in
+            options.filter != .archived && agent.pinKey.map { pinnedAt[$0] != nil } == true
+        }
+        let pinned = sorted.filter(isPinned)
+        if !pinned.isEmpty {
+            sections.append(ListSection(id: "pinned", kind: .pinned, title: "置顶", agents: pinned))
+        }
+        var ordered = sorted.filter { !isPinned($0) }
+        let showsFolders = options.grouping != .status || options.project != nil
+        let folders = showsFolders ? AgentFolderGroup.resolve(folderSource ?? Array(agents)) : [:]
+
+        func folderSections(_ candidates: [AgentSummary], parent: String? = nil) -> [ListSection] {
+            var keys: [AgentFolderKey] = []
+            var rows: [AgentFolderKey: [AgentSummary]] = [:]
+            for agent in candidates {
+                guard let key = agent.folderKey, folders[key] != nil else { continue }
+                if rows[key] == nil {
+                    keys.append(key)
+                    rows[key] = []
+                }
+                if !isPinned(agent) { rows[key]?.append(agent) }
             }
+            return keys.compactMap { key in
+                guard let folder = folders[key], let members = rows[key] else { return nil }
+                return ListSection(id: key.id, kind: .folder(folder), title: folder.folder.name, agents: members, parentSectionID: parent)
+            }
+        }
+
+        if options.grouping != .project && showsFolders {
+            sections += folderSections(sorted)
+            ordered.removeAll { $0.folderKey.flatMap { folders[$0] } != nil }
         }
         switch options.grouping {
         case .none:
@@ -110,21 +141,31 @@ public enum ListArrangement {
             }
         case .project:
             // `ordered` is already sorted, so each group keeps the order and its first member leads.
-            var keys: [String] = []
-            var groups: [String: [AgentSummary]] = [:]
-            for agent in ordered {
-                let key = agent.scopedProjectKey
-                if groups[key] == nil { keys.append(key) }
-                groups[key, default: []].append(agent)
-            }
+            var seenProjects: Set<String> = []
+            let pinnedWithFolders = pinned.filter { $0.folderKey.flatMap { folders[$0] } != nil }
+            var keys = (ordered + pinnedWithFolders).map(\.scopedProjectKey).filter { seenProjects.insert($0).inserted }
+            let groups = Dictionary(grouping: sorted.filter { !isPinned($0) || $0.folderKey.flatMap { folders[$0] } != nil },
+                                    by: \.scopedProjectKey)
             if options.sort == .name {
                 keys.sort { groups[$0]![0].projectName.localizedStandardCompare(groups[$1]![0].projectName) == .orderedAscending }
             }
-            sections += keys.map { key in
+            for key in keys {
                 let members = groups[key]!
                 let host = options.hostNames.count > 1 ? members[0].hostID.flatMap { options.hostNames[$0] } : nil
                 let title = host.map { "\(members[0].projectName) · \($0)" } ?? members[0].projectName
-                return ListSection(id: "project:\(key)", kind: .project(key: key), title: title, agents: members)
+                let id = "project:\(key)"
+                let blocks = folderSections(members, parent: id)
+                let loose = members.filter { !isPinned($0) && $0.folderKey.flatMap { folders[$0] } == nil }
+                if blocks.isEmpty {
+                    sections.append(ListSection(id: id, kind: .project(key: key), title: title, agents: loose))
+                } else {
+                    sections.append(ListSection(id: id, kind: .project(key: key), title: title, agents: [],
+                                                projectAnchor: members[0], projectRowCount: members.filter { !isPinned($0) }.count))
+                    sections += blocks
+                    if !loose.isEmpty {
+                        sections.append(ListSection(id: "project-loose:\(key)", kind: .projectLoose, title: "", agents: loose, parentSectionID: id))
+                    }
+                }
             }
         }
         return sections
@@ -142,7 +183,7 @@ public enum ListArrangement {
     }
 
     private static func family(of listed: [AgentSummary], options: ListOptions) -> SubAgentFamily {
-        SubAgentFamily(listed, foldsWorkspaces: folds(options) && options.provider == nil)
+        SubAgentFamily(listed, foldsWorkspaces: folds(options) && options.provider == nil, respectsFolders: true)
     }
 
     private static func folds(_ options: ListOptions) -> Bool {
@@ -174,7 +215,8 @@ public enum ListArrangement {
         case .finished:
             if sections[..<index].contains(where: { $0.kind == .live }) { return section.title }
             return index > 0 ? "最近" : nil
-        case .pinned, .project, .status, .live:
+        case .projectLoose: return nil
+        case .pinned, .project, .folder, .status, .live:
             return section.title
         }
     }
@@ -215,14 +257,15 @@ public enum ListArrangement {
         var latest: [String: AgentSummary] = [:]
         for section in fresh { for agent in section.agents { latest[agent.key] = agent } }
         let heldKeys = Set(held.flatMap { $0.agents.map(\.key) })
+        let latestSections = Dictionary(uniqueKeysWithValues: fresh.map { ($0.id, $0) })
         var result = held.compactMap { section -> ListSection? in
-            var kept = section
+            var kept = latestSections[section.id] ?? section
             kept.agents = section.agents.compactMap { latest[$0.key] }
-            return kept.agents.isEmpty ? nil : kept
+            return kept.agents.isEmpty && latestSections[section.id]?.agents.isEmpty != true ? nil : kept
         }
         for section in fresh {
             let arrived = section.agents.filter { !heldKeys.contains($0.key) }
-            guard !arrived.isEmpty else { continue }
+            guard !arrived.isEmpty || (section.agents.isEmpty && !result.contains(where: { $0.id == section.id })) else { continue }
             if let index = result.firstIndex(where: { $0.id == section.id }) {
                 result[index].agents += arrived
             } else {

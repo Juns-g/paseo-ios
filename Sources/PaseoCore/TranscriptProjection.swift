@@ -473,15 +473,25 @@ public struct ModelReference: Equatable, Sendable {
         query.isEmpty || ([id, label] + aliases).contains { $0.localizedStandardContains(query) }
     }
 
-    public static func mark(provider: String, baseProvider: String? = nil, model: String?, aliases: [String] = []) -> String {
+    public static func mark(provider: String, baseProvider: String? = nil, model: String? = nil, aliases: [String] = []) -> String {
         func family(_ id: String) -> String? {
-            switch id.lowercased() {
-            case "claude", "claude-code", "claude_code", "anthropic": "claude"
+            let id = id.lowercased()
+            return switch id {
+            case "agy": "antigravity"
+            case "trae", "traecli", "traex": "trae"
+            case "dsh", "deepseek": "deepseek"
+            case let name where name.hasPrefix("agy-"): "antigravity"
+            case let name where name.hasPrefix("omp-"): "omp"
+            case let name where name.hasPrefix("codex-"): "codex"
+            case let name where name.hasPrefix("claude-"): "claude"
+            case let name where name.hasPrefix("trae-"): "trae"
+            case let name where name.hasPrefix("deepseek"): "deepseek"
+            case "claude", "claude_code", "anthropic": "claude"
             case "codex", "openai", "openai-codex": "codex"
             case "gemini", "google": "gemini"
             case "open-code", "opencode": "opencode"
             case "cursor-agent", "cursor": "cursor"
-            case "antigravity", "copilot", "devin", "fx", "grok", "hermes", "kiro", "minimax", "omp", "pi": id.lowercased()
+            case "antigravity", "copilot", "devin", "fx", "grok", "hermes", "kiro", "minimax", "omp", "pi": id
             default: nil
             }
         }
@@ -493,6 +503,7 @@ public struct ModelReference: Equatable, Sendable {
             if tail.hasPrefix("claude-") { return "claude" }
             if tail.hasPrefix("gpt-") || tail.hasPrefix("codex-") { return "codex" }
             if tail.hasPrefix("gemini-") { return "gemini" }
+            if tail.hasPrefix("deepseek") { return "deepseek" }
             if tail.hasPrefix("grok-") { return "grok" }
             if tail.hasPrefix("minimax-") || tail.hasPrefix("minimax_") { return "minimax" }
         }

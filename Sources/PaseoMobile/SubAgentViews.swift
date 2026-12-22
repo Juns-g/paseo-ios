@@ -102,12 +102,17 @@ private struct SubAgentsSheet: View {
                                 NavigationLink {
                                     ProviderChildTimeline(ref: ProviderChildRef(parent: ref, childId: child.id), child: child)
                                 } label: {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(child.name)
-                                        if let task = child.description, !task.isEmpty, task != child.name {
-                                            Text(task).font(.subheadline).foregroundStyle(.secondary)
+                                    HStack(spacing: 12) {
+                                        ProviderMark(provider: ModelReference.mark(provider: child.provider,
+                                                                                  baseProvider: session?.providerBases[child.provider]),
+                                                     size: 20)
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(child.name)
+                                            if let task = child.description, !task.isEmpty, task != child.name {
+                                                Text(task).font(.subheadline).foregroundStyle(.secondary)
+                                            }
+                                            Text(child.statusLabel).font(.caption).foregroundStyle(.secondary)
                                         }
-                                        Text(child.statusLabel).font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
                             }

@@ -9,6 +9,9 @@ final class AgentActions {
     var renaming: AgentSummary?
     var labeling: AgentSummary?
     var deleting: AgentSummary?
+    var folderPrompt: AgentFolderPrompt?
+    var disbandingFolder: AgentFolderGroup?
+    var folderFailure: AgentFolderWriteFailure?
     var failure: String?
 
     @ObservationIgnored weak var store: AppStore?
@@ -19,6 +22,9 @@ final class AgentActions {
             do {
                 try await action(store)
                 Haptics.play(success)
+            } catch let report as AgentFolderWriteFailure {
+                Haptics.play(.warning)
+                folderFailure = report
             } catch {
                 // A swipe or menu action in a read-only session is skipped quietly (and logged).
                 guard let text = failureText(error) else { return }
@@ -79,6 +85,7 @@ struct AgentMenuItems: View {
             }
         }
         Section {
+            AgentFolderMenuItems(agent: agent)
             Button("重命名", systemImage: "pencil") { actions.renaming = agent }
             Button("添加标签", systemImage: "tag") { actions.labeling = agent }
             Button("复制 ID", systemImage: "doc.on.doc") { actions.copyID(agent) }
@@ -123,10 +130,20 @@ struct AgentActionPrompts: ViewModifier {
             } message: { agent in
                 Text("“\(agent.displayTitle)”及其记录会从守护进程中永久删除，无法恢复。只想收起它可以改用归档。")
             }
+            .sheet(item: $actions.folderPrompt) { AgentFolderPromptView(prompt: $0) }
+            .alert("解散文件夹？", isPresented: presence(\.disbandingFolder), presenting: actions.disbandingFolder) { group in
+                Button("取消", role: .cancel) {}
+                Button("解散", role: .destructive) {
+                    actions.run { try await $0.editFolder(group.key, .disband) }
+                }
+            } message: { group in
+                Text("“\(group.folder.name)”中的会话会移出文件夹，仍可在原项目中打开。")
+            }
+            .sheet(item: $actions.folderFailure) { AgentFolderFailureView(report: $0) }
             .failureAlert($actions.failure)
     }
 
-    private func presence(_ keyPath: ReferenceWritableKeyPath<AgentActions, AgentSummary?>) -> Binding<Bool> {
+    private func presence<Value>(_ keyPath: ReferenceWritableKeyPath<AgentActions, Value?>) -> Binding<Bool> {
         Binding(get: { actions[keyPath: keyPath] != nil }, set: { if !$0 { actions[keyPath: keyPath] = nil } })
     }
 

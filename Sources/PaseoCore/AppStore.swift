@@ -560,7 +560,7 @@ public final class AppStore {
     public func agent(_ ref: AgentRef) -> AgentSummary? {
         guard let session = sessions[ref.hostID] else { return nil }
         return session.agents[ref.agentId] ?? session.archived?.first { $0.id == ref.agentId }
-            ?? session.pinnedArchived[ref.agentId]
+            ?? session.pinnedArchived[ref.agentId] ?? session.agentDetails[ref.agentId]
     }
 
     /// The live agent on any enabled host (DEBUG launch arguments name agents by id alone).
@@ -863,6 +863,48 @@ public final class AppStore {
         return prompts.visible(agent.pendingPermissions, of: ref).map { request in
             (request, prompts.token(for: request.id, of: ref).map { "\(request.id)#\($0)" } ?? request.id)
         }
+    }
+
+    public var folderPresentationAgents: [AgentSummary] {
+        enabledSessions.flatMap { session in
+            let loaded = Array(session.agents.values) + (session.archived ?? []) +
+                session.pinnedArchived.values.filter(session.isPinned) + Array(session.agentDetails.values)
+            var ids: Set<String> = []
+            return loaded.filter { ids.insert($0.id).inserted }
+        }
+    }
+
+    public func canEditFolder(of agent: AgentSummary) -> Bool {
+        agent.folderProject != nil && session(for: agent)?.canWriteFolders == true
+    }
+
+    public func canEditFolder(_ key: AgentFolderKey) -> Bool {
+        key.hostID.flatMap { sessions[$0] }?.canWriteFolders == true
+    }
+
+    public func isFolderCollapsed(_ key: AgentFolderKey) -> Bool {
+        key.hostID.flatMap { sessions[$0] }?.local.collapsedSections.contains(key.id) == true
+    }
+
+    public func setFolderCollapsed(_ collapsed: Bool, _ key: AgentFolderKey) {
+        key.hostID.flatMap { sessions[$0] }?.updateLocal {
+            if collapsed { $0.collapsedSections.insert(key.id) } else { $0.collapsedSections.remove(key.id) }
+        }
+    }
+
+    public func folderChoices(for agent: AgentSummary) async throws -> [AgentFolderGroup] {
+        try await route(agent).folderChoices(for: agent)
+    }
+
+    public func move(_ agent: AgentSummary, to destination: AgentFolderDestination) async throws {
+        try await route(agent).move(agent, to: destination)
+    }
+
+    public func editFolder(_ key: AgentFolderKey, _ edit: AgentFolderEdit) async throws {
+        guard let hostID = key.hostID, let session = sessions[hostID] else {
+            throw BridgeError.runtime("文件夹所属主机不可用")
+        }
+        try await session.editFolder(key, edit)
     }
 
     public func archive(_ agent: AgentSummary) async throws { try await route(agent).archive(agent) }

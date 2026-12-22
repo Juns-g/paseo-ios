@@ -33,6 +33,7 @@ const CAPABILITIES = {
   [CLIENT_CAPS.explicitEventSubscriptions]: true,
   [CLIENT_CAPS.allProviders]: true,
   [CLIENT_CAPS.projectlessWorkspaces]: true,
+  [CLIENT_CAPS.backgroundAgents]: true, // Only requested by the folder inventory.
   [CLIENT_CAPS.providerSubagents]: true,
   [CLIENT_CAPS.projectedSubagentTimeline]: true,
   [CLIENT_CAPS.selectiveAgentTimeline]: true,
@@ -72,11 +73,32 @@ const stamp = (value: string | null | undefined) => {
 // ---------------------------------------------------------------- agents
 
 type Entry = { agent: any; project?: any };
+type FolderProject = { projectKey?: string | null };
 
-function summarize({ agent, project }: Entry) {
+function folderValue(value: any) {
+  if (!value || typeof value.id !== "string" || !value.id.trim() || value.id.length > 128 ||
+    typeof value.name !== "string" || !value.name.trim() || value.name.trim().length > 80 ||
+    !Number.isFinite(value.updatedAt) ||
+    (value.colorIndex != null && (!Number.isInteger(value.colorIndex) || value.colorIndex < 1 || value.colorIndex > 8)) ||
+    (value.customColor != null && (typeof value.customColor !== "string" ||
+      value.customColor.length !== 7 || !/^#[0-9a-f]{6}$/i.test(value.customColor)))) return null;
+  return {
+    id: value.id, name: value.name.trim(), updatedAt: value.updatedAt,
+    ...(value.colorIndex == null ? {} : { colorIndex: value.colorIndex }),
+    ...(value.customColor == null ? {} : { customColor: value.customColor }),
+  };
+}
+
+function folderProjectOf({ agent, project }: Entry, c: DaemonClient | null): FolderProject | null {
+  if (typeof project?.projectKey === "string" && project.projectKey) return { projectKey: project.projectKey };
+  if (project === null && agent.workspaceId && c && serverFeatures(c).projectlessWorkspaces === true) return {};
+  return null;
+}
+
+function summarize({ agent, project }: Entry, remember = true) {
   const status = agent.activeTurn ? "running" : agent.status;
   const pending: any[] = agent.pendingPermissions ?? [];
-  rememberPermissions(agent.id, pending);
+  if (remember) rememberPermissions(agent.id, pending);
   const labels: Record<string, string> = agent.labels ?? {};
   const standalone = project === null && agent.workspaceId && client &&
     serverFeatures(client).projectlessWorkspaces === true;
@@ -86,6 +108,8 @@ function summarize({ agent, project }: Entry) {
     title: agent.title || null,
     provider: agent.provider,
     model: agent.model ?? null,
+    folder: folderValue(agent.metadata?.monocodeFolder),
+    folderProject: folderProjectOf({ agent, project }, client),
     cwd: agent.cwd,
     projectKey: standalone ? "paseo:standalone" : project?.projectKey ?? agent.cwd,
     projectName: standalone ? "独立工作区" : project?.projectName ?? agent.cwd.split("/").pop() ?? agent.cwd,
@@ -102,7 +126,7 @@ function summarize({ agent, project }: Entry) {
     lastUserMessageAt: stamp(agent.lastUserMessageAt),
     lastError: agent.lastError ?? null,
     archivedAt: stamp(agent.archivedAt),
-    workspaceId: rememberWorkspace(agent.id, agent.workspaceId ?? null),
+    workspaceId: remember ? rememberWorkspace(agent.id, agent.workspaceId ?? null) : agent.workspaceId ?? null,
     branch: project?.checkout?.currentBranch ?? null,
     // Paseo's own bookkeeping labels (parent agent, open tabs…) are not the user's tags.
     labels: Object.fromEntries(Object.entries(labels).filter(([key]) => !key.startsWith("paseo."))),
@@ -368,6 +392,10 @@ interface Timeline {
 let client: DaemonClient | null = null;
 let stopStatus: (() => void) | null = null;
 let directory: any = null;
+let directoryRequest = 0;
+let connectionGeneration = 0;
+const detailReads = new Map<string, object>();
+const directoryDetails = new Map<string, ReturnType<typeof summarize>>();
 const projects = new Map<string, any>();
 const pendingAgents = new Map<string, object>();
 const removedAgents = new Set<string>();
@@ -471,6 +499,8 @@ function describe(next: DaemonClient, transport: string, connectMs: number | nul
     hasServerQueue: features.agentMessageQueue === true,
     canEnqueue: features.agentMessageQueue === true && features.nonAgentMessageQueue === true,
     canProviderChildren: features.providerSubagents === true,
+    supportsFolders: features.entityMetadata === true,
+    folderWriteAllowed: canWriteFolderMetadata(next),
     connectMs,
   };
 }
@@ -542,6 +572,7 @@ async function adopt({ slot }: { slot: string }) {
   client = next;
   stopStatus = next.subscribeConnectionStatus((state: any) => {
     if (client !== next) return;
+    connectionGeneration++;
     if (state.status === "connected") emit({ type: "serverInfo", info: describe(next, chosen.transport, null) });
     emit({ type: "connection", status: state.status, error: next.lastError ?? null });
   });
@@ -568,6 +599,9 @@ async function disconnect() {
   const current = client;
   if (!current) return {};
   client = null;
+  connectionGeneration++;
+  directoryRequest++;
+  detailReads.clear();
   stopStatus?.();
   stopStatus = null;
   // Release daemon-side subscriptions while the socket is still up; close() rejects in-flight RPCs.
@@ -601,28 +635,34 @@ async function disconnect() {
 
 async function listAgents() {
   const c = requireClient();
+  const request = ++directoryRequest;
+  listing = null;
   void directory?.release().catch(() => {});
   const query = { sort: [{ key: "updated_at", direction: "desc" }], page: { limit: DIRECTORY_PAGE } } as const;
   const first: any = await c.fetchAgents({ ...query, subscribe: {} } as any);
-  if (client !== c) {
+  if (client !== c || request !== directoryRequest) {
     await first.subscription.release();
     throw new Error("线路已切换");
   }
   directory = first.subscription;
+  // Start before subscribing: the SDK replays buffered upserts synchronously at subscribe().
+  const published = publishDirectory(c, query, first);
   let initial = true;
   directory.subscribe({
     snapshot: (snapshot: any) => {
       // Re-snapshot after reconnect: the daemon re-sends the first page; rebuild everything.
-      if (initial) return;
+      if (initial || request !== directoryRequest || client !== c) return;
       void publishDirectory(c, query, snapshot).catch((error) =>
         native.log("warn", `directory refresh failed: ${safeMessage(error)}`),
       );
     },
     update: (message: any) => {
-      if (message.type !== "agent_update") return;
+      if (message.type !== "agent_update" || request !== directoryRequest || client !== c) return;
       const p = message.payload;
       const id = p.kind === "upsert" ? p.agent.id : p.agentId;
       liveUpdated.add(id);
+      detailReads.delete(id);
+      directoryDetails.delete(id);
       if (p.kind === "upsert") {
         if (p.project != null || (p.project === null && serverFeatures(c).projectlessWorkspaces)) projects.set(id, p.project);
         removedAgents.delete(id);
@@ -638,7 +678,7 @@ async function listAgents() {
     },
   });
   initial = false;
-  return { count: await publishDirectory(c, query, first) };
+  return { count: await published };
 }
 
 /** Agents with a live update since the current listing began; later pages must not overwrite them. */
@@ -654,12 +694,19 @@ let listing: Map<string, any> | null = null;
  * so a later live update is never overtaken by an older snapshot.
  */
 async function publishDirectory(c: DaemonClient, query: object, first: any) {
+  if (directoryTimer !== null) clearTimeout(directoryTimer);
+  flushDirectory();
   liveUpdated.clear();
+  directoryDetails.clear();
   const mine = new Map<string, any>();
   listing = mine;
   const shape = (entries: Entry[]) => {
-    for (const e of entries) projects.set(e.agent.id, e.project);
-    const fresh = entries.filter((e) => !e.agent.internal && !liveUpdated.has(e.agent.id)).map(summarize);
+    const fresh = entries.filter((e) => !e.agent.internal && !liveUpdated.has(e.agent.id)).map((e) => {
+      const detail = directoryDetails.get(e.agent.id);
+      if (detail) return detail;
+      projects.set(e.agent.id, e.project);
+      return summarize(e);
+    });
     for (const agent of fresh) mine.set(agent.id, agent);
     return fresh;
   };
@@ -675,6 +722,7 @@ async function publishDirectory(c: DaemonClient, query: object, first: any) {
   // A newer listing (re-snapshot) took over: its own snapshot follows.
   if (listing !== mine) return count;
   listing = null;
+  directoryDetails.clear();
   emit({ type: "agents", reset: true, upserts: [...mine.values()], removals: [] });
   return count;
 }
@@ -829,6 +877,129 @@ async function listArchived() {
   }
   native.log("warn", `archived list capped at ${ARCHIVED_MAX_PAGES} pages`);
   return { agents };
+}
+
+// ---------------------------------------------------------------- shared agent folders
+
+function canWriteFolderMetadata(c: DaemonClient) {
+  const permissions = c.getLastServerInfoMessage()?.permissions;
+  return permissions === undefined || permissions.includes("workspace.write");
+}
+
+function folderClient(writable: boolean, generation = connectionGeneration) {
+  if (writable !== true) throw new Error("只读模式：无法修改文件夹");
+  const c = requireClient();
+  if (!c.isConnected || generation !== connectionGeneration) throw new Error("主机连接已更改");
+  if (serverFeatures(c).entityMetadata !== true) throw new Error("这台主机不支持文件夹");
+  if (!canWriteFolderMetadata(c)) throw new Error("此连接对工作区只读");
+  return c;
+}
+
+/** Exhaust the scoped directory independently of the sidebar's page cap. Creation order
+ * keeps cursor positions stable across metadata and activity updates. */
+async function folderAgents({ scope, writable }: { scope: FolderProject; writable: boolean }) {
+  const c = folderClient(writable);
+  const generation = connectionGeneration;
+  const agents = new Map<string, ReturnType<typeof summarize>>();
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const page = await c.fetchAgents({
+      filter: { includeArchived: true, ...(scope.projectKey ? { projectKeys: [scope.projectKey] } : {}) },
+      ...(serverFeatures(c).backgroundWorkspaces === true ? { includeBackground: true } : {}),
+      sort: [{ key: "created_at", direction: "desc" }],
+      page: { limit: DIRECTORY_PAGE, ...(cursor ? { cursor } : {}) },
+    });
+    folderClient(writable, generation);
+    for (const entry of page.entries) {
+      const placement = folderProjectOf(entry, c);
+      if (!entry.agent.internal && placement && (placement.projectKey ?? null) === (scope.projectKey ?? null)) {
+        agents.set(entry.agent.id, summarize(entry, false));
+      }
+    }
+    if (!page.pageInfo.hasMore) return { generation, agents: [...agents.values()] };
+    cursor = page.pageInfo.nextCursor ?? undefined;
+    if (!cursor || cursors.has(cursor)) throw new Error("无法读取完整的文件夹会话列表");
+    cursors.add(cursor);
+  } while (cursor);
+}
+
+/** Exact-ID read for an open conversation or a post-write reconciliation. A directory
+ * upsert/removal received during the read already provides a newer view of this agent. */
+async function getAgentDetail({ agentId }: { agentId: string }) {
+  const c = requireClient();
+  const generation = connectionGeneration;
+  const marker = {};
+  detailReads.set(agentId, marker);
+  try {
+    const entry = await c.fetchAgent(agentId);
+    if (client !== c || generation !== connectionGeneration) throw new Error("主机连接已更改");
+    if (detailReads.get(agentId) !== marker) return {};
+    if (!entry || entry.agent.internal) throw new Error("找不到会话");
+    projects.set(agentId, entry.project);
+    const agent = summarize(entry);
+    // Protect a newer exact read from a page still in flight.
+    if (listing) {
+      directoryDetails.set(agentId, agent);
+      if (listing.has(agentId)) listing.set(agentId, agent);
+    }
+    if (pendingAgents.has(agentId)) pendingAgents.set(agentId, agent);
+    emit({ type: "agentDetail", agent });
+    return {};
+  } finally {
+    if (detailReads.get(agentId) === marker) detailReads.delete(agentId);
+  }
+}
+
+type FolderWrite = {
+  folder: unknown; generation: number; writable: boolean; scope: FolderProject; expectedFolderID: string | null;
+};
+
+async function setAgentFolders({
+  agentIds, folder, generation, writable, scope, expectedFolderID,
+}: FolderWrite & { agentIds: string[] }) {
+  const c = folderClient(writable, generation);
+  if (!Number.isSafeInteger(generation) || !scope ||
+    (expectedFolderID !== null && typeof expectedFolderID !== "string")) throw new Error("缺少文件夹读取状态");
+  if (!agentIds.length || new Set(agentIds).size !== agentIds.length ||
+    agentIds.some((id) => typeof id !== "string" || !id.trim())) throw new Error("无效的会话列表");
+  const value = folderValue(folder);
+  if (folder !== null && value === null) throw new Error("文件夹信息无效");
+  const succeeded: string[] = [];
+  const failed: { id: string; error: string }[] = [];
+  const refreshFailed: typeof failed = [];
+  for (const agentId of agentIds) {
+    let shouldReconcile = false;
+    try {
+      folderClient(writable, generation);
+      shouldReconcile = true;
+      const current = await c.fetchAgent(agentId);
+      folderClient(writable, generation);
+      const placement = current && folderProjectOf(current, c);
+      if (!current || current.agent.id !== agentId || current.agent.internal ||
+        !placement || (placement.projectKey ?? null) !== (scope.projectKey ?? null) ||
+        (folderValue(current.agent.metadata?.monocodeFolder)?.id ?? null) !== expectedFolderID) {
+        throw new Error("会话的项目或文件夹已更改");
+      }
+      await c.setAgentMetadata(agentId, { monocodeFolder: value });
+      succeeded.push(agentId);
+    } catch (error) {
+      failed.push({ id: agentId, error: safeMessage(error) || "文件夹更新失败" });
+    }
+    if (shouldReconcile) {
+      try {
+        folderClient(writable, generation);
+        await getAgentDetail({ agentId });
+      } catch (error) {
+        refreshFailed.push({ id: agentId, error: safeMessage(error) || "无法读取会话" });
+      }
+    }
+  }
+  return { succeeded, failed, refreshFailed };
+}
+
+function setAgentFolder({ agentId, ...write }: FolderWrite & { agentId: string }) {
+  return setAgentFolders({ ...write, agentIds: [agentId] });
 }
 
 // ---------------------------------------------------------------- timeline ops
@@ -1870,6 +2041,10 @@ const methods: Record<string, (args: any) => Promise<unknown>> = {
   usageReports,
   registerPushToken,
   unregisterPushToken,
+  folderAgents,
+  getAgentDetail,
+  setAgentFolder,
+  setAgentFolders,
   ...agentActions,
 };
 

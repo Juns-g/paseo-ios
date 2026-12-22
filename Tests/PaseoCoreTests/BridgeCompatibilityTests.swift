@@ -89,6 +89,45 @@ private final class BridgeFixture: @unchecked Sendable {
     const fixtureDaemonKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
     let fixtureMode = "auth";
     let feed = null;
+    let fixtureDirectory = null;
+    const fixtureFolder = { id: "folder-a", name: " Draft ", colorIndex: 2, updatedAt: 1767225600123 };
+    function fixtureAgent(id, folder, project = "project-a", archived = false) {
+        return {
+            project: project === null ? null : {
+                projectKey: project, projectName: "Demo", workspaceName: "Demo workspace",
+                checkout: {
+                    cwd: "/home/demo/repo", isGit: false, currentBranch: null,
+                    remoteUrl: null, isPaseoOwnedWorktree: false, mainRepoRoot: null,
+                },
+            },
+            agent: {
+                id, cwd: "/home/demo/repo", provider: "agy-cli", model: null, workspaceId: "workspace-" + id,
+                title: "Demo " + id, status: "idle", currentModeId: null, availableModes: [], persistence: null,
+                createdAt: fixtureDate, updatedAt: fixtureDate, lastUserMessageAt: null, pendingPermissions: [],
+                archivedAt: archived ? fixtureDate : null,
+                capabilities: {
+                    supportsStreaming: true, supportsSessionPersistence: true, supportsDynamicModes: true,
+                    supportsMcpServers: true, supportsReasoningStream: true, supportsToolInvocations: true,
+                },
+                metadata: { monocodeFolder: folder, otherPlugin: { preserved: true } },
+            },
+        };
+    }
+    const fixtureEntries = [
+        fixtureAgent("task-a", fixtureFolder), fixtureAgent("task-b", fixtureFolder),
+        fixtureAgent("task-c", { ...fixtureFolder, colorIndex: 99 }),
+        fixtureAgent("task-d", fixtureFolder, "project-a", true),
+        fixtureAgent("task-archived", fixtureFolder, "project-a", true),
+        fixtureAgent("task-other", fixtureFolder, "project-b"),
+        fixtureAgent("task-standalone", fixtureFolder, null),
+    ];
+    function folderUpdate(entry) {
+        if (fixtureDirectory !== null && !entry.agent.archivedAt) {
+            fixtureSession(fixtureDirectory, "agent_update", {
+                kind: "upsert", subscriptionId: "fixture-directory", ...entry,
+            });
+        }
+    }
     function fixtureReceive(id, frame) {
         setTimeout(() => __paseoWs(id, "message", JSON.stringify(frame)), 0);
     }
@@ -98,7 +137,10 @@ private final class BridgeFixture: @unchecked Sendable {
     function fixtureInfo(id) {
         fixtureSession(id, "status", {
             status: "server_info", serverId: "fixture", version: "0.22.0",
-            features: fixtureFeatures,
+            features: fixtureSockets.get(id).startsWith("folders")
+                ? { ...fixtureFeatures, entityMetadata: true, workspaceMultiplicity: true }
+                : fixtureFeatures,
+            permissions: fixtureSockets.get(id) === "folders-readonly" ? ["workspace.read"] : undefined,
         });
     }
     function fixtureChild(parentAgentId, id, status = "running") {
@@ -114,6 +156,15 @@ private final class BridgeFixture: @unchecked Sendable {
         attachments: [fixtureAttachment], sender: { kind: "user" }, held: true, state: "queued" };
     globalThis.__fixture = (command, value) => {
         if (command === "mode") fixtureMode = value;
+        if (command === "dropFolderSocket" && fixtureDirectory !== null) {
+            __paseoWs(fixtureDirectory, "close", null, 1006, "Fixture offline");
+            fixtureDirectory = null;
+        }
+        if (command === "folderChange") {
+            const entry = fixtureEntries.find(e => e.agent.id === "task-b");
+            entry.agent.metadata.monocodeFolder = { ...fixtureFolder, name: value, updatedAt: 1767225600124 };
+            folderUpdate(entry);
+        }
         if (command === "child" && feed !== null) {
             fixtureSession(feed, "agent.provider_subagents.update", {
                 kind: "upsert", subagent: fixtureChild(value, "shared", "completed"),
@@ -136,7 +187,9 @@ private final class BridgeFixture: @unchecked Sendable {
                 auth: frame.capabilities.device_auth, projectless: frame.capabilities.projectless_workspaces,
             }));
             switch (fixtureSockets.get(id)) {
-                case "legacy": fixtureInfo(id); break;
+                case "legacy":
+                case "folders":
+                case "folders-readonly": fixtureInfo(id); break;
                 case "refused":
                     fixtureReceive(id, { type: "hello.rejected", reason: "auth_required", accepts: ["device_auth", "invite"] });
                     __native.wsClose(id, 4401, "Authentication required");
@@ -163,6 +216,45 @@ private final class BridgeFixture: @unchecked Sendable {
         switch (message.type) {
             case "ping":
                 respond("pong", { serverReceivedAt: Date.now(), serverSentAt: Date.now() });
+                break;
+            case "fetch_agents_request": {
+                const cursor = message.page?.cursor;
+                const entries = fixtureEntries.filter(e => (message.filter?.includeArchived || !e.agent.archivedAt) &&
+                    (!message.filter?.projectKeys || message.filter.projectKeys.includes(e.project?.projectKey)));
+                if (message.subscribe) fixtureDirectory = id;
+                respond("fetch_agents_response", {
+                    entries: cursor ? entries.slice(1) : entries.slice(0, 1),
+                    subscriptionId: message.subscribe ? "fixture-directory" : undefined,
+                    pageInfo: { nextCursor: cursor || entries.length <= 1 ? null : "fixture-next", prevCursor: null,
+                        hasMore: !cursor && entries.length > 1 },
+                });
+                break;
+            }
+            case "fetch_agent_request": {
+                const entry = fixtureEntries.find(e => e.agent.id === message.agentId);
+                respond("fetch_agent_response", { agent: entry?.agent ?? null, project: entry?.project ?? null, error: null });
+                break;
+            }
+            case "agent.metadata.update.request": {
+                const entry = fixtureEntries.find(e => e.agent.id === message.agentId);
+                const folder = message.patch.monocodeFolder;
+                const accepted = !!entry && message.agentId !== "task-d";
+                if (accepted && folder === null) delete entry.agent.metadata.monocodeFolder;
+                else if (accepted) entry.agent.metadata.monocodeFolder = folder;
+                __native.post(JSON.stringify({
+                    type: "fixtureFolderPatch", id: message.agentId, keys: Object.keys(message.patch),
+                    folderKeys: folder ? Object.keys(folder).sort() : [], explicitNull: folder === null,
+                    folder, preserved: entry?.agent.metadata.otherPlugin.preserved === true,
+                }));
+                respond("agent.metadata.update.response", {
+                    agentId: message.agentId, accepted, metadata: accepted ? entry.agent.metadata : null,
+                    error: accepted ? null : "Fixture refused update",
+                });
+                if (accepted) folderUpdate(entry);
+                break;
+            }
+            case "subscription.release.request":
+                respond("subscription.release.response", { subscriptionId: message.subscriptionId });
                 break;
             case "project.list.request":
                 respond("project.list.response", { projects: [] });
@@ -195,6 +287,16 @@ private final class BridgeFixture: @unchecked Sendable {
                 break;
             }
             case "get_providers_snapshot_request":
+                if (fixtureSockets.get(id) === "folders") {
+                    respond("get_providers_snapshot_response", {
+                        generatedAt: fixtureDate, entries: [],
+                        compactSnapshot: { thinkingSets: [], entries: [{
+                            provider: "agy-cli", extends: "acp", source: "custom", label: "Demo ACP", enabled: true,
+                            status: "ready", models: [{ id: "agy-cli:demo/example-model", label: "Demo model" }],
+                        }] },
+                    });
+                    break;
+                }
                 respond("get_providers_snapshot_response", {
                     generatedAt: fixtureDate, entries: [{
                         provider: "custom-fixture", source: "custom", extends: "antigravity",
@@ -424,4 +526,144 @@ private let fixtureConnect = #"{"target":"127.0.0.1:18741","clientId":"fixture-c
         "parentId": "parent-b", "childId": "shared", "direction": "before", "cursor": try #require(tail.start),
     ])
     #expect(!older.hasOlder && older.rows.first?.seq == 1)
+}
+
+private struct FixtureFolderPatch: Decodable, Sendable {
+    let id: String
+    let keys: [String]
+    let folderKeys: [String]
+    let explicitNull: Bool
+    let folder: AgentFolder?
+    let preserved: Bool
+}
+
+private struct FixtureList: Decodable, Sendable { let count: Int }
+
+@Test func bridgeFolderSnapshotsUpdatesReconnectAndExactWrites() async throws {
+    let fixture = BridgeFixture()
+    try await fixture.start()
+    defer { fixture.shutdown() }
+    await fixture.fixture("mode", "folders")
+    let info: ServerInfo = try await fixture.request("connect", fixtureConnect.replacingOccurrences(of: "false", with: "true"))
+    #expect(info.supportsFolders)
+    let providers: FixtureProviders = try await fixture.call("providers")
+    let provider = try #require(providers.providers.first)
+    #expect(provider.id == "agy-cli" && provider.baseProvider == "acp")
+    #expect(ModelReference.mark(provider: provider.id, baseProvider: provider.baseProvider) == "antigravity")
+
+    let listed: FixtureList = try await fixture.call("listAgents")
+    #expect(listed.count == 5)
+    func snapshots() async throws -> [[AgentSummary]] {
+        try await fixture.events(of: "agents", as: BridgeEvent.self).compactMap { event in
+            if case .agents(true, let agents, _) = event { return agents }
+            return nil
+        }
+    }
+    let first = try #require(try await snapshots().last)
+    #expect(first.first { $0.id == "task-a" }?.folder?.name == "Draft")
+    #expect(first.first { $0.id == "task-b" }?.folder?.updatedAt == 1_767_225_600_123)
+    #expect(first.first { $0.id == "task-b" }?.folderProject?.projectKey == "project-a")
+    #expect(first.first { $0.id == "task-c" }?.folder == nil)
+    #expect(first.first { $0.id == "task-standalone" }?.folderProject == .init(projectKey: nil))
+
+    await fixture.fixture("folderChange", "Changed elsewhere")
+    for _ in 0..<100 {
+        let events = try await fixture.events(of: "agents", as: BridgeEvent.self)
+        if events.contains(where: {
+            if case .agents(false, let agents, _) = $0 { return agents.contains { $0.folder?.name == "Changed elsewhere" } }
+            return false
+        }) { break }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    let updates = try await fixture.events(of: "agents", as: BridgeEvent.self)
+    #expect(updates.contains {
+        if case .agents(false, let agents, _) = $0 { return agents.contains { $0.folder?.name == "Changed elsewhere" } }
+        return false
+    })
+
+    let scope = AgentFolderProject(projectKey: "project-a")
+    let inventory: AgentFolderInventory = try await fixture.request("folderAgents", #"{"scope":{"projectKey":"project-a"},"writable":true}"#)
+    #expect(Set(inventory.agents.map(\.id)) == ["task-a", "task-b", "task-c", "task-d", "task-archived"])
+    #expect(inventory.agents.first { $0.id == "task-d" }?.isArchived == true)
+    let standalone: AgentFolderInventory = try await fixture.request("folderAgents", #"{"scope":{},"writable":true}"#)
+    #expect(standalone.agents.map(\.id) == ["task-standalone"])
+
+    func write(_ method: String, _ args: PaseoBridge.FolderWrite) async throws -> AgentFolderWriteResult {
+        let json = String(decoding: try JSONEncoder().encode(args), as: UTF8.self)
+        return try await fixture.request(method, json)
+    }
+    let renamed = try #require(AgentFolder(id: "folder-a", name: "Reviewed", colorIndex: 8,
+                                          customColor: "#AB12CD", updatedAt: 1_767_225_600_456))
+    await #expect(throws: BridgeError.self) {
+        _ = try await write("setAgentFolder", .init(agentId: "task-a", folder: renamed, scope: scope,
+                                                   expectedFolderID: "folder-a", generation: inventory.generation, writable: false))
+    }
+    await #expect(throws: BridgeError.self) {
+        _ = try await write("setAgentFolders", .init(agentIds: ["task-a", "task-a"], folder: renamed, scope: scope,
+                                                    expectedFolderID: "folder-a", generation: inventory.generation, writable: true))
+    }
+    let partial = try await write("setAgentFolders", .init(agentIds: ["task-a", "task-b", "task-archived", "task-d", "task-other"],
+                                                          folder: renamed, scope: scope, expectedFolderID: "folder-a",
+                                                          generation: inventory.generation, writable: true))
+    #expect(partial.succeeded == ["task-a", "task-b", "task-archived"])
+    #expect(partial.failed.map(\.id) == ["task-d", "task-other"])
+    #expect(partial.refreshFailed.isEmpty)
+    let cleared = try await write("setAgentFolder", .init(agentId: "task-b", folder: nil, scope: scope,
+                                                         expectedFolderID: "folder-a", generation: inventory.generation, writable: true))
+    #expect(cleared.succeeded == ["task-b"])
+    let patches = try await fixture.events(of: "fixtureFolderPatch", as: FixtureFolderPatch.self)
+    #expect(patches.map(\.id) == ["task-a", "task-b", "task-archived", "task-d", "task-b"])
+    #expect(patches.allSatisfy { $0.keys == ["monocodeFolder"] && $0.preserved })
+    #expect(patches.first?.folder == renamed)
+    #expect(patches.first?.folderKeys == ["colorIndex", "customColor", "id", "name", "updatedAt"])
+    #expect(patches.last?.explicitNull == true)
+    // Active writes may reconcile through a newer subscribed update. Verify the exact-detail
+    // read independently and that the archived write, off that subscription, also posts it.
+    let _: [String: String] = try await fixture.call("getAgentDetail", ["agentId": "task-a"])
+    let _: [String: String] = try await fixture.call("getAgentDetail", ["agentId": "task-b"])
+    let details = try await fixture.events(of: "agentDetail", as: BridgeEvent.self).compactMap { event -> AgentSummary? in
+        if case .agentDetail(let agent) = event { return agent }
+        return nil
+    }
+    #expect(details.last { $0.id == "task-a" }?.folder == renamed)
+    #expect(details.first { $0.id == "task-archived" }?.folder == renamed)
+    #expect(details.first { $0.id == "task-d" }?.folder?.name == "Draft")
+    #expect(details.last { $0.id == "task-b" }?.folder == nil)
+    #expect(details.last { $0.id == "task-b" } != nil)
+
+    await fixture.fixture("dropFolderSocket", "")
+    for _ in 0..<150 {
+        if try await snapshots().count >= 2 { break }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    let reconnected = try #require(try await snapshots().dropFirst().last)
+    #expect(reconnected.first { $0.id == "task-a" }?.folder == renamed)
+    #expect(reconnected.first { $0.id == "task-b" }?.folder == nil)
+    let refreshed: FixtureList = try await fixture.call("listAgents")
+    #expect(refreshed.count == 5)
+    #expect(try await snapshots().last?.first { $0.id == "task-a" }?.folder == renamed)
+    await #expect(throws: BridgeError.self) {
+        _ = try await write("setAgentFolder", .init(agentId: "task-a", folder: nil, scope: scope,
+                                                   expectedFolderID: "folder-a", generation: inventory.generation, writable: true))
+    }
+    let final: [FixtureFolderPatch] = try await fixture.events(of: "fixtureFolderPatch", as: FixtureFolderPatch.self)
+    #expect(final.count == patches.count)
+}
+
+@Test(arguments: ["legacy", "folders-readonly"])
+func bridgeFolderWritesNeverSendToUnsupportedOrReadOnlyHost(mode: String) async throws {
+    let fixture = BridgeFixture()
+    try await fixture.start()
+    defer { fixture.shutdown() }
+    await fixture.fixture("mode", mode)
+    let info: ServerInfo = try await fixture.request("connect", fixtureConnect)
+    #expect(info.supportsFolders == (mode == "folders-readonly"))
+    if mode == "folders-readonly" { #expect(info.folderWriteAllowed == false) }
+    await #expect(throws: BridgeError.self) {
+        let _: AgentFolderWriteResult = try await fixture.request("setAgentFolder", """
+            {"agentId":"task-a","scope":{"projectKey":"project-a"},"expectedFolderID":"folder-a","writable":true,"folder":null}
+            """)
+    }
+    let frames = try await fixture.events(of: "fixtureFolderPatch", as: FixtureFolderPatch.self)
+    #expect(frames.isEmpty)
 }

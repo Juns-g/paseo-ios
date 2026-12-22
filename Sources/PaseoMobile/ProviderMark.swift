@@ -2,6 +2,7 @@
 // monocode/mobile/src/features/sessions/providerSvgs.ts (MIT, Copyright (c) 2026 Nick).
 import PaseoCore
 import SwiftUI
+import UIKit
 
 /// A provider's mark, drawn from its SVG path data so it is crisp at any size and takes the
 /// surrounding foreground style when it is a single-colour mark. Providers without art get a
@@ -24,6 +25,29 @@ struct ProviderMark: View {
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
+    }
+}
+
+/// Native menus consume a Label's Image, so rasterize the same local vector for their icon slot.
+@MainActor
+enum ProviderMenuIcon {
+    private static let images = NSCache<NSString, UIImage>()
+
+    static func image(for mark: String) -> Image {
+        let key = mark as NSString
+        if let image = images.object(forKey: key) { return Image(uiImage: image).renderingMode(.template) }
+        let renderer = ImageRenderer(content: ProviderMark(provider: mark, size: 18).foregroundStyle(.black))
+        renderer.scale = 3
+        guard let image = renderer.uiImage else { return Image(systemName: "cpu") }
+        images.countLimit = 128
+        images.setObject(image, forKey: key)
+        return Image(uiImage: image).renderingMode(.template)
+    }
+}
+
+extension AgentSummary {
+    @MainActor func providerMark(in store: AppStore) -> String {
+        ModelReference.mark(provider: provider, baseProvider: store.session(for: self)?.providerBases[provider], model: model)
     }
 }
 
@@ -104,8 +128,8 @@ struct ProviderArt: Sendable {
     static func displayName(for provider: String) -> String {
         let names = ["claude": "Claude", "codex": "Codex", "cursor": "Cursor", "grok": "Grok", "opencode": "OpenCode", "pi": "Pi",
                      "omp": "OMP", "fx": "FX", "hermes": "Hermes", "antigravity": "Antigravity", "devin": "Devin",
-                     "gemini": "Gemini", "copilot": "Copilot", "kiro": "Kiro", "minimax": "MiniMax"]
-        let id = canonical(provider)
+                     "gemini": "Gemini", "deepseek": "DeepSeek", "trae": "TRAE", "copilot": "Copilot", "kiro": "Kiro", "minimax": "MiniMax"]
+        let id = canonical(ModelReference.mark(provider: provider))
         return names[id] ?? (provider.isEmpty ? provider : provider.prefix(1).uppercased() + provider.dropFirst())
     }
 
@@ -146,7 +170,16 @@ struct ProviderArt: Sendable {
         func layer(_ d: String, _ paint: Paint = .tint, evenOdd: Bool = false) -> Layer {
             Layer(path: SVGPath.parse(d), paint: paint, evenOdd: evenOdd)
         }
+        let standard = CGRect(x: 0, y: 0, width: 24, height: 24)
         return [
+            "gemini": ProviderArt(viewBox: standard, layers: [
+                layer(ProviderPathData.gemini, .gradient(Gradient(colors: [Color(hex: 0x3D70E9), Color(hex: 0x80ADFF)]),
+                                                         start: .bottomLeading, end: .topTrailing)),
+            ]),
+            "trae": ProviderArt(viewBox: standard, layers: [layer(ProviderPathData.trae, evenOdd: true)]),
+            "deepseek": ProviderArt(viewBox: standard, layers: [
+                layer(ProviderPathData.deepseek, .color(Color(hex: 0x4D6BFE)), evenOdd: true),
+            ]),
             "claude": ProviderArt(viewBox: square, layers: [layer(ProviderPathData.claude, .color(Color(hex: 0xD97757)))]),
             "codex": ProviderArt(viewBox: square, layers: [
                 Layer(path: Path(ellipseIn: CGRect(x: 5, y: 6, width: 18, height: 18)), paint: .color(.white)),
@@ -178,7 +211,7 @@ struct ProviderArt: Sendable {
     }()
 }
 
-private extension Color {
+extension Color {
     init(hex: UInt32) {
         self.init(red: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255, blue: Double(hex & 0xFF) / 255)
     }

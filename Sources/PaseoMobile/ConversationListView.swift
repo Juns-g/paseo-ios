@@ -42,9 +42,11 @@ struct ConversationListView: View {
         let holder = selectionHolder(in: sections, folded: folded)
         TimelineView(.everyMinute) { context in
             list(highlighting: holder) {
-                ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
+                ForEach(Array(sections.enumerated()).filter {
+                    $0.element.parentSectionID.map { !store.collapsedSections.contains($0) } ?? true
+                }, id: \.element.id) { index, section in
                     Section {
-                        if !store.collapsedSections.contains(section.id) {
+                        if !isCollapsed(section) {
                             ForEach(visibleAgents(in: section), id: \.key) { agent in
                                 row(agent, context: AgentRowContext(
                                     now: context.date,
@@ -66,7 +68,9 @@ struct ConversationListView: View {
                             }
                         }
                     } header: {
-                        if let title = ListArrangement.headerTitle(at: index, in: sections) {
+                        if case .folder(let folder) = section.kind {
+                            AgentFolderHeader(group: folder)
+                        } else if let title = ListArrangement.headerTitle(at: index, in: sections) {
                             header(section, title: title)
                         }
                     }
@@ -146,7 +150,9 @@ struct ConversationListView: View {
     /// that row, so the sidebar shows where you are.
     private func selectionHolder(in sections: [ListSection], folded: SubAgentFamily) -> AgentRef? {
         guard let ref = selection?.wrappedValue, var agent = store.agent(ref) else { return nil }
-        let rows = Set(sections.flatMap { visibleAgents(in: $0).map(\.key) })
+        let rows = Set(sections.filter { !isCollapsed($0) && ($0.parentSectionID.map {
+            !store.collapsedSections.contains($0)
+        } ?? true) }.flatMap { visibleAgents(in: $0).map(\.key) })
         guard !rows.contains(agent.key) else { return nil }
         var seen: Set<String> = [agent.key]
         while let holder = folded.holder(of: agent), seen.insert(holder.key).inserted {
@@ -175,7 +181,8 @@ struct ConversationListView: View {
 
     /// Every enabled host's conversations in one list (or the filtered host's).
     private var arrangedSections: [ListSection] {
-        ListArrangement.sections(listSource, pinnedAt: store.pinKeys, options: listOptions)
+        ListArrangement.sections(listSource, pinnedAt: store.pinKeys, options: listOptions,
+                                 folderSource: store.folderPresentationAgents)
     }
 
     private var listOptions: ListOptions {
@@ -254,6 +261,16 @@ struct ConversationListView: View {
         return ids.sorted { ProviderArt.displayName(for: $0).localizedStandardCompare(ProviderArt.displayName(for: $1)) == .orderedAscending }
     }
 
+    private func filterMark(for provider: String) -> String {
+        let host = hostFilter
+        let project = isSearching ? nil : scope
+        let marks = Set(store.allAgents.lazy.filter {
+            $0.provider == provider && (host == nil || $0.hostID == host) &&
+                (project == nil || $0.scopedProjectKey == project)
+        }.map { $0.providerMark(in: store) })
+        return marks.count == 1 ? marks.first ?? provider : ModelReference.mark(provider: provider)
+    }
+
     private var isFiltering: Bool { filter != .all || providerFilter != nil || hostFilter != nil }
 
     private func visibleAgents(in section: ListSection) -> ArraySlice<AgentSummary> {
@@ -263,7 +280,11 @@ struct ConversationListView: View {
     /// `scoped`: the list shows one project's rows (search looks everywhere, so rows say theirs).
     private func showsProject(in section: ListSection, scoped: Bool) -> Bool {
         if scoped { return false }
-        if case .project = section.kind { return false } else { return true }
+        switch section.kind {
+        case .project, .projectLoose: return false
+        case .folder: return section.parentSectionID == nil
+        default: return true
+        }
     }
 
     // MARK: Rows
@@ -314,6 +335,7 @@ struct ConversationListView: View {
         // Attached to the row, so it pops from the row rather than floating mid-screen.
         .confirmationDialog(agent.displayTitle, isPresented: Binding(get: { moreFor?.key == agent.key }, set: { if !$0 { moreFor = nil } }),
                             titleVisibility: .visible) {
+            AgentFolderMenuItems(agent: agent)
             Button("重命名") { actions.renaming = agent }
             Button("添加标签") { actions.labeling = agent }
             Button("复制 ID") { actions.copyID(agent) }
@@ -323,6 +345,11 @@ struct ConversationListView: View {
     }
 
     // MARK: Section headers
+
+    private func isCollapsed(_ section: ListSection) -> Bool {
+        if case .folder(let group) = section.kind { return store.isFolderCollapsed(group.key) }
+        return store.collapsedSections.contains(section.id)
+    }
 
     private func header(_ section: ListSection, title: String) -> some View {
         let collapsed = store.collapsedSections.contains(section.id)
@@ -337,7 +364,7 @@ struct ConversationListView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
                 if collapsed {
-                    Text("\(section.agents.count)")
+                    Text("\(section.projectRowCount ?? section.agents.count)")
                         .font(.subheadline)
                         .foregroundStyle(.tertiary)
                         .monospacedDigit()
@@ -354,7 +381,7 @@ struct ConversationListView: View {
         .buttonStyle(.plain)
         .contextMenu {
             // Project sections are per host; the raw key and host come from their members.
-            if case .project = section.kind, let first = section.agents.first, let host = first.hostID {
+            if case .project = section.kind, let first = section.projectAnchor ?? section.agents.first, let host = first.hostID {
                 Button("在此项目新建对话", systemImage: "square.and.pencil") {
                     router.newConversation = .init(hostID: host, projectKey: first.projectKey)
                 }
@@ -449,7 +476,16 @@ struct ConversationListView: View {
                 if providers.count > 1 || providerFilter != nil {
                     Picker("智能体", selection: $providerFilter) {
                         Label("全部智能体", systemImage: "person.2").tag(String?.none)
-                        ForEach(providers, id: \.self) { Text(ProviderArt.displayName(for: $0)).tag(Optional($0)) }
+                        ForEach(providers, id: \.self) { id in
+                            let identity = ModelReference.mark(provider: id)
+                            let name = ProviderArt.displayName(for: id)
+                            Label {
+                                Text(identity == id.lowercased() ? name : "\(name) (\(id))")
+                            } icon: {
+                                ProviderMenuIcon.image(for: filterMark(for: id))
+                            }
+                            .tag(Optional(id))
+                        }
                     }
                     .pickerStyle(.inline)
                 }

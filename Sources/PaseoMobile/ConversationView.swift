@@ -47,12 +47,21 @@ struct ConversationView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { contentFrame = $0 }
         .navigationTitle(agent?.displayTitle ?? "会话")
-        .navigationSubtitle(subtitle)
         .navigationBarTitleDisplayMode(.inline)
         // On the phone the composer takes the bottom edge; the tab bar comes back with the list.
         .toolbar(isSplitLayout ? .automatic : .hidden, for: .tabBar)
         .toolbar {
             if let agent {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 2) {
+                        Text(agent.displayTitle).font(.headline).lineLimit(1)
+                        HStack(spacing: 4) {
+                            ProviderMark(provider: agent.providerMark(in: store), size: 14)
+                            Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu("更多", systemImage: "ellipsis") {
                         Section {

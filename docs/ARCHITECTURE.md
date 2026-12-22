@@ -218,6 +218,14 @@ The terminal screen and a conversation on the phone hide the tab bar.
   - 新建对话 (button, ⌘N, empty state) preselects the scope's host and project.
   - The scope is stored per device (`pref.listProject`) and used again while that project is listed,
     else the list shows everything. The iPad sidebar is the same list, so it shares the scope.
+- **Folders.** A session's assignment is the `monocodeFolder` key in its daemon agent metadata.
+  Host ID, daemon project ID (or the host's projectless scope) and folder ID identify a folder.
+  Presentation comes from the greatest folder Unix-ms timestamp, then the greatest agent update
+  timestamp, then the lexicographically greatest agent ID (UTF-8 order). Hidden and pinned
+  members contribute to this choice. Workspace rows fold within the same assignment, and pinned
+  sessions keep their place above folders. Collapse state stays in the device's per-host lists.
+  An edit reads all scope pages, including archived sessions visible to the host connection, then
+  patches each member individually. The result names failed sessions and refreshes from the daemon.
 - **Sub-agents** (`SubAgentFamily`, unit-tested; parent from the `paseo.parent-agent-id` label, as the
   official app; a parent on another daemon doesn't count).
   - While its parent is in the list, a child has no row of its own. The parent's row shows "↳ 13", or

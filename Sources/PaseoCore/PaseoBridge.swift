@@ -216,6 +216,48 @@ public final class PaseoBridge: @unchecked Sendable {
         try await perform("deleteAgent", ["agentId": agentId])
     }
 
+    func folderAgents(in scope: AgentFolderProject, writable: Bool) async throws -> AgentFolderInventory {
+        struct Args: Encodable { let scope: AgentFolderProject; let writable: Bool }
+        return try await request("folderAgents", Args(scope: scope, writable: writable))
+    }
+
+    func getAgentDetail(_ agentId: String) async throws {
+        try await perform("getAgentDetail", ["agentId": agentId])
+    }
+
+    func setAgentFolder(_ folder: AgentFolder?, agentId: String, scope: AgentFolderProject, expectedFolderID: String?, generation: Int, writable: Bool) async throws -> AgentFolderWriteResult {
+        try await request("setAgentFolder", FolderWrite(agentId: agentId, folder: folder, scope: scope, expectedFolderID: expectedFolderID,
+                                                        generation: generation, writable: writable))
+    }
+
+    func setAgentFolders(_ folder: AgentFolder?, agentIds: [String], scope: AgentFolderProject, expectedFolderID: String, generation: Int, writable: Bool) async throws -> AgentFolderWriteResult {
+        try await request("setAgentFolders", FolderWrite(agentIds: agentIds, folder: folder, scope: scope, expectedFolderID: expectedFolderID,
+                                                        generation: generation, writable: writable))
+    }
+
+    struct FolderWrite: Encodable {
+        var agentId: String? = nil
+        var agentIds: [String]? = nil
+        let folder: AgentFolder?
+        let scope: AgentFolderProject
+        let expectedFolderID: String?
+        let generation: Int
+        let writable: Bool
+
+        func encode(to encoder: Encoder) throws {
+            var fields = encoder.container(keyedBy: Key.self)
+            try fields.encodeIfPresent(agentId, forKey: .agentId)
+            try fields.encodeIfPresent(agentIds, forKey: .agentIds)
+            try fields.encode(folder, forKey: .folder)
+            try fields.encode(scope, forKey: .scope)
+            try fields.encode(expectedFolderID, forKey: .expectedFolderID)
+            try fields.encode(generation, forKey: .generation)
+            try fields.encode(writable, forKey: .writable)
+        }
+
+        private enum Key: String, CodingKey { case agentId, agentIds, folder, scope, expectedFolderID, generation, writable }
+    }
+
     public func renameAgent(_ agentId: String, to name: String) async throws {
         try await perform("renameAgent", ["agentId": agentId, "name": name])
     }

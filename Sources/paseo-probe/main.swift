@@ -116,7 +116,7 @@ let bridge = PaseoBridge(
             counter.add("pinBatches")
         case .timelineError:
             counter.add("timelineErrors")
-        case .serverInfo, .providerChildren, .providerChildChanged, .serverQueue:
+        case .serverInfo, .agentDetail, .providerChildren, .providerChildChanged, .serverQueue:
             break
         case .workspaceName:
             counter.add("workspaceNames")

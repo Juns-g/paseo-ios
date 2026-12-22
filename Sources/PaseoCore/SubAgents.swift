@@ -71,25 +71,34 @@ public struct SubAgentFamily: Sendable {
     private var siblings: Set<String> = []
     private var agents: [String: AgentSummary] = [:]
 
+    private struct Workspace: Hashable {
+        let key: String
+        let folder: AgentFolderKey?
+    }
+
     /// `agents` are every host's loaded, unarchived conversations.
-    public init(_ agents: some Collection<AgentSummary>, foldsWorkspaces: Bool = false) {
+    public init(_ agents: some Collection<AgentSummary>, foldsWorkspaces: Bool = false, respectsFolders: Bool = false) {
         for agent in agents where !agent.isArchived {
             self.agents[agent.key] = agent
         }
         for agent in self.agents.values {
-            guard let parent = Self.parentKey(of: agent), parent != agent.key, self.agents[parent] != nil else { continue }
+            guard let parent = Self.parentKey(of: agent), parent != agent.key, let parentAgent = self.agents[parent],
+                  !respectsFolders || parentAgent.folderKey == agent.folderKey else { continue }
             holders[agent.key] = parent
         }
         if foldsWorkspaces {
             let open = self.agents.values.filter { holders[$0.key] == nil }
-            var leads: [String: AgentSummary] = [:]
+            var leads: [Workspace: AgentSummary] = [:]
             for agent in open {
-                guard let workspace = agent.pinKey else { continue }
+                guard let pin = agent.pinKey else { continue }
+                let workspace = Workspace(key: pin, folder: respectsFolders ? agent.folderKey : nil)
                 if let lead = leads[workspace], !Self.outranks(agent, lead) { continue }
                 leads[workspace] = agent
             }
             for agent in open {
-                guard let lead = agent.pinKey.flatMap({ leads[$0] }), lead.key != agent.key else { continue }
+                guard let pin = agent.pinKey,
+                      let lead = leads[Workspace(key: pin, folder: respectsFolders ? agent.folderKey : nil)],
+                      lead.key != agent.key else { continue }
                 holders[agent.key] = lead.key
                 siblings.insert(agent.key)
             }

@@ -17,6 +17,8 @@ public struct DiskCache: Sendable {
         directory = Self.root.appendingPathComponent("\(Self.version)/\(hostID.uuidString)", isDirectory: true)
     }
 
+    init(directory: URL) { self.directory = directory }
+
     /// Bytes used by every host's cache.
     public static func totalSize() -> Int {
         let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey])

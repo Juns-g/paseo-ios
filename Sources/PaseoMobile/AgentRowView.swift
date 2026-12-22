@@ -21,6 +21,8 @@ struct AgentRowContext {
 enum RowMetrics {
     static let insets = EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
     static let lineSpacing: CGFloat = 3
+    static let iconWidth: CGFloat = 22
+    static let iconSpacing: CGFloat = 12
 }
 
 /// The host a row lives on, in a quiet capsule.
@@ -79,48 +81,52 @@ enum AgentCue {
 }
 
 /// Monocode's detailed SessionCard: two lines, the Paseo title with its time, then the branch
-/// (and project) — or what the agent waits for — with the model and its provider's mark. A leading
+/// (and project) — or what the agent waits for — with the model. A leading
 /// emoji is the title's first glyph, as in ChatGPT's and Claude's sidebars, so every row's title,
 /// meta line and separator share one leading edge.
 struct AgentRow: View {
+    @Environment(AppStore.self) private var store
     let agent: AgentSummary
     let context: AgentRowContext
 
     var body: some View {
         let cue = AgentCue(agent)
-        VStack(alignment: .leading, spacing: RowMetrics.lineSpacing) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(TitleText.inlineEmoji(agent.displayTitle))
-                    .font(.body.weight(.semibold))
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                if cue == .unread {
-                    Circle().fill(cue.color).frame(width: 7, height: 7)
+        HStack(spacing: RowMetrics.iconSpacing) {
+            ProviderMark(provider: agent.providerMark(in: store), size: 20)
+                .frame(width: RowMetrics.iconWidth, height: RowMetrics.iconWidth)
+            VStack(alignment: .leading, spacing: RowMetrics.lineSpacing) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(TitleText.inlineEmoji(agent.displayTitle))
+                        .font(.body.weight(.semibold))
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                    if cue == .unread {
+                        Circle().fill(cue.color).frame(width: 7, height: 7)
+                    }
+                    if context.showsPin {
+                        Image(systemName: "pin.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .accessibilityLabel("已置顶")
+                    }
+                    Spacer(minLength: 6)
+                    // The right edge holds one thing only: the time, or Monocode's "⠹ 运行中".
+                    CueTime(cue: cue, date: agent.updatedDate, now: context.now)
                 }
-                if context.showsPin {
-                    Image(systemName: "pin.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .accessibilityLabel("已置顶")
-                }
-                Spacer(minLength: 6)
-                // The right edge holds one thing only: the time, or Monocode's "⠹ 运行中".
-                CueTime(cue: cue, date: agent.updatedDate, now: context.now)
+                // No label chips: the official sidebar leaves agents' key=value labels out of its rows (they
+                // are often other agents' bookkeeping). They stay searchable and are listed in 添加标签.
+                AgentRowMeta(agent: agent, cue: cue, showsProject: context.showsProject, hostBadge: context.hostBadge,
+                             subAgents: context.subAgents, parentTitle: context.parentTitle)
             }
-            // No label chips: the official sidebar leaves agents' key=value labels out of its rows (they
-            // are often other agents' bookkeeping). They stay searchable and are listed in 添加标签.
-            AgentRowMeta(agent: agent, cue: cue, showsProject: context.showsProject, hostBadge: context.hostBadge,
-                         subAgents: context.subAgents, parentTitle: context.parentTitle)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         // Separators start at the title, as in Messages.
-        .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+        .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + RowMetrics.iconWidth + RowMetrics.iconSpacing }
         .accessibilityElement(children: .combine)
     }
 }
 
-/// Monocode's drawer row: one line, the provider's mark where a chat app shows its icon (the
-/// terminal spinner takes its place while the agent works), the title, and a compact age.
+/// Monocode's drawer row: provider mark, title, compact age and a trailing cue while it works.
 struct CompactAgentRow: View {
     @Environment(AppStore.self) private var store
     let agent: AgentSummary
@@ -128,10 +134,8 @@ struct CompactAgentRow: View {
 
     var body: some View {
         let cue = AgentCue(agent)
-        HStack(spacing: 12) {
-            AgentMark(provider: ModelReference.mark(provider: agent.provider,
-                                                   baseProvider: store.session(for: agent)?.providerBases[agent.provider],
-                                                   model: agent.model), cue: cue)
+        HStack(spacing: RowMetrics.iconSpacing) {
+            AgentMark(provider: agent.providerMark(in: store), cue: cue)
             Text(agent.displayTitle)
                 .font(.system(size: 17, weight: cue == .unread ? .semibold : .regular))
                 .lineLimit(1)
@@ -143,6 +147,9 @@ struct CompactAgentRow: View {
             }
             if let badge = context.hostBadge { HostBadge(label: badge) }
             if let rollup = context.subAgents { SubAgentCount(rollup: rollup) }
+            if cue == .working {
+                TerminalSpinner().font(.system(size: 13)).foregroundStyle(cue.color)
+            }
             Text(RelativeTime.age(of: agent.updatedDate, now: context.now))
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
@@ -151,28 +158,20 @@ struct CompactAgentRow: View {
                 .fixedSize()
         }
         .frame(minHeight: 32)
-        .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+        .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + RowMetrics.iconWidth + RowMetrics.iconSpacing }
         .accessibilityElement(children: .combine)
     }
 }
 
 /// The row's mark, as wide as a nav row's icon so titles start level. A dot on its corner carries
-/// unread, waiting or failed; while the agent works, the spinner stands in for the mark.
+/// unread, waiting or failed.
 private struct AgentMark: View {
     let provider: String
     let cue: AgentCue
 
     var body: some View {
-        ZStack {
-            if cue == .working {
-                TerminalSpinner()
-                    .font(.system(size: 18))
-                    .foregroundStyle(cue.color)
-            } else {
-                ProviderMark(provider: provider, size: 20)
-            }
-        }
-        .frame(width: 22, height: 22)
+        ProviderMark(provider: provider, size: 20)
+        .frame(width: RowMetrics.iconWidth, height: RowMetrics.iconWidth)
         .overlay(alignment: .topTrailing) {
             if cue == .needsInput || cue == .failed || cue == .unread {
                 Circle()
@@ -217,9 +216,8 @@ private struct CueTime: View {
 }
 
 /// Branch (with the project when the section doesn't name it) on the left — or, in its colour,
-/// what the agent waits for or why it failed — and the model with its provider's mark on the right.
+/// what the agent waits for or why it failed — and the model on the right.
 private struct AgentRowMeta: View {
-    @Environment(AppStore.self) private var store
     let agent: AgentSummary
     let cue: AgentCue
     let showsProject: Bool
@@ -268,12 +266,6 @@ private struct AgentRowMeta: View {
                     .truncationMode(.middle)
                     .rowMetaRole(.model)
             }
-            // Small and dimmed, so the second line stays lighter than the title.
-            ProviderMark(provider: ModelReference.mark(provider: agent.provider,
-                                                        baseProvider: store.session(for: agent)?.providerBases[agent.provider],
-                                                        model: agent.model), size: 12)
-                .opacity(0.55)
-                .rowMetaRole(.mark)
         }
         .font(.subheadline)
         .foregroundStyle(.secondary)
@@ -347,8 +339,6 @@ private enum RowMetaRole {
     case count
     /// The model name, on the right; gives way below the place's floor.
     case model
-    /// The provider mark after the model.
-    case mark
 }
 
 private struct RowMetaRoleKey: LayoutValueKey {
@@ -359,12 +349,10 @@ private extension View {
     func rowMetaRole(_ role: RowMetaRole) -> some View { layoutValue(key: RowMetaRoleKey.self, value: role) }
 }
 
-/// "[badge] ⑂ branch · project [↳ N] … model [mark]" on one baseline: the leading group flush left with
-/// 8 pt between parts, the model and its mark flush right, at least 4 pt between the two.
+/// "[badge] ⑂ branch · project [↳ N] … model" on one baseline, with the model flush right.
 private struct RowMetaLayout: Layout {
     var minimumPlace: CGFloat
     var spacing: CGFloat = 8
-    var markSpacing: CGFloat = 5
     var gap: CGFloat = 4
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -383,16 +371,15 @@ private struct RowMetaLayout: Layout {
     private func frames(width: CGFloat?, subviews: Subviews) -> [(index: Int, frame: CGRect)] {
         func first(_ role: RowMetaRole) -> Int? { subviews.indices.first { subviews[$0][RowMetaRoleKey.self] == role } }
         let fixed = subviews.indices.filter { subviews[$0][RowMetaRoleKey.self] == .fixed }
-        let place = first(.place), floor = first(.floor), count = first(.count), model = first(.model), mark = first(.mark)
+        let place = first(.place), floor = first(.floor), count = first(.count), model = first(.model)
         let ideal = subviews.map { $0.sizeThatFits(.unspecified) }
 
         let leadingFixed = fixed.reduce(0) { $0 + ideal[$1].width + spacing }
         let countWidth = count.map { ideal[$0].width + spacing } ?? 0
-        let markWidth = mark.map { ideal[$0].width + (model == nil ? 0 : markSpacing) } ?? 0
         let placeIdeal = place.map { ideal[$0].width } ?? 0
         let modelIdeal = model.map { ideal[$0].width } ?? 0
         let placeFloor = floor.map { ideal[$0].width } ?? minimumPlace
-        let available = (width ?? .infinity) - leadingFixed - countWidth - markWidth - gap
+        let available = (width ?? .infinity) - leadingFixed - countWidth - gap
         let share = RowMetaWidths.allocate(available: available, place: placeIdeal, placeFloor: placeFloor, model: modelIdeal)
 
         // Each part at the width it was given (a truncating text may come back narrower, never wider).
@@ -416,14 +403,7 @@ private struct RowMetaLayout: Layout {
             x[count] = cursor
             cursor += sizes[count].width + spacing
         }
-        // The model group sits flush right (right after the leading group when there is no width).
-        let modelGroup = (model.map { sizes[$0].width } ?? 0) + markWidth
-        var trailing = width.map { $0 - modelGroup } ?? (cursor - spacing + gap)
-        if let model {
-            x[model] = trailing
-            trailing += sizes[model].width + markSpacing
-        }
-        if let mark { x[mark] = trailing }
+        if let model { x[model] = width.map { $0 - sizes[model].width } ?? (cursor - spacing + gap) }
 
         // One first-text baseline for every part.
         let baselines = subviews.indices.map { index in
