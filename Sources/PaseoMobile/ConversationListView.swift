@@ -43,36 +43,33 @@ struct ConversationListView: View {
                                     pinnedLimit: showsAllPinned ? nil : Self.pinnedPreview)
         let holder = snapshot.selectionHolder(for: selection?.wrappedValue, in: plan)
 
-        VStack(spacing: 0) {
-            // A sibling of the List, so neither bounce nor refresh draws through the strip.
-            if !snapshot.isSearching && (snapshot.projects.count > 1 || snapshot.scope != nil) {
-                VStack(spacing: 0) {
+        TimelineView(.everyMinute) { context in
+            list(highlighting: holder) {
+                if !snapshot.isSearching && (snapshot.projects.count > 1 || snapshot.scope != nil) {
                     ProjectStrip(chips: snapshot.chips, selection: $projectScopeID).equatable()
-                    Divider()
+                        .listRowInsets(EdgeInsets())
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .selectionDisabled(true)
                 }
-                .background(Color(.systemBackground))
-            }
-            TimelineView(.everyMinute) { context in
-                list(highlighting: holder) {
-                    ForEach(plan.sections) { block in
-                        if block.header == .row {
-                            sectionHeader(block)
-                                .listRowSeparator(.hidden)
-                        } else {
-                            Section {
-                                sectionRows(block, snapshot: snapshot, now: context.date, holder: holder)
-                            } header: {
-                                if block.header == .section { sectionHeader(block) }
-                            }
+                ForEach(plan.sections) { block in
+                    if block.header == .row {
+                        sectionHeader(block)
+                            .listRowSeparator(.hidden)
+                    } else {
+                        Section {
+                            sectionRows(block, snapshot: snapshot, now: context.date, holder: holder)
+                        } header: {
+                            if block.header == .section { sectionHeader(block) }
                         }
                     }
                 }
-                .listStyle(.plain)
-                .refreshable { await store.refresh() }
             }
-            .overlay { emptyState(isEmpty: plan.sections.isEmpty, archiveLoaded: snapshot.archiveLoaded) }
-            .overlay(alignment: .top) { ConnectionBanner() }
+            .listStyle(.plain)
+            .refreshable { await store.refresh() }
         }
+        .overlay { emptyState(isEmpty: plan.sections.isEmpty, archiveLoaded: snapshot.archiveLoaded) }
+        .safeAreaInset(edge: .top, spacing: 0) { ConnectionBanner() }
         .onChange(of: moreFor?.key) { _, key in held = key == nil ? nil : snapshot }
         // Its conversation left (archived elsewhere or its host turned off).
         .onChange(of: moreFor?.ref.map { !snapshot.contains($0) }) { _, gone in if gone == true { moreFor = nil } }
@@ -85,8 +82,6 @@ struct ConversationListView: View {
         }
         .navigationTitle(title(snapshot))
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(Color(.systemBackground), for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         .toolbarTitleMenu { hostMenu }
         .toolbar { toolbar(snapshot) }
         .toolbar { projectsButton(snapshot) }
@@ -304,12 +299,16 @@ struct ConversationListView: View {
         if isEmpty {
             if filter == .archived && !archiveLoaded {
                 ProgressView()
+                    .allowsHitTesting(false)
             } else if !query.isEmpty {
                 ContentUnavailableView.search(text: query)
+                    .allowsHitTesting(false)
             } else if filter != .all {
                 ContentUnavailableView("没有\(filter.title)的会话", systemImage: filter.systemImage)
+                    .allowsHitTesting(false)
             } else if let providerFilter {
                 ContentUnavailableView("没有 \(ProviderArt.displayName(for: providerFilter)) 的会话", systemImage: "line.3.horizontal.decrease")
+                    .allowsHitTesting(false)
             } else if store.enabledSessions.contains(where: { $0.connection == .connected }) {
                 ContentUnavailableView {
                     Label("还没有会话", systemImage: "bubble.left.and.bubble.right")
@@ -319,6 +318,7 @@ struct ConversationListView: View {
                     Button("新建对话") { router.newConversationInScope() }
                         .buttonStyle(.glassProminent)
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
