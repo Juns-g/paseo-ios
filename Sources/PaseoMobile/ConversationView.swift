@@ -22,6 +22,7 @@ struct ConversationView: View {
     @State private var contentFrame: CGRect?
 
     var body: some View {
+        let title = agent.map { store.folded.title(of: $0) } ?? "会话"
         // A ZStack (not a Group) keeps its own frame inside the safe area, so its top edge is
         // where the header ends even though the transcript inside ignores the safe area.
         ZStack {
@@ -46,7 +47,7 @@ struct ConversationView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { contentFrame = $0 }
-        .navigationTitle(agent?.displayTitle ?? "会话")
+        .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         // On the phone the composer takes the bottom edge; the tab bar comes back with the list.
         .toolbar(isSplitLayout ? .automatic : .hidden, for: .tabBar)
@@ -54,7 +55,7 @@ struct ConversationView: View {
             if let agent {
                 ToolbarItem(placement: .principal) {
                     VStack(spacing: 2) {
-                        Text(agent.displayTitle).font(.headline).lineLimit(1)
+                        Text(title).font(.headline).lineLimit(1)
                         HStack(spacing: 4) {
                             ProviderMark(provider: agent.providerMark(in: store), size: 14)
                             Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)

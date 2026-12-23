@@ -18,6 +18,7 @@ struct ConversationListView: View {
     @State private var providerFilter: String?
     @State private var query = ""
     @State private var showsAllPinned = false
+    @State private var showsExternalChildren = false
     /// The conversation whose "更多" swipe action is showing its options.
     @State private var moreFor: AgentSummary?
     /// Row order frozen while a row's dialog is open, so live activity can't move the row
@@ -31,16 +32,16 @@ struct ConversationListView: View {
     @State private var showsProjects = false
     @State private var searchPresented = false
     @FocusState private var searchFocused: Bool
-    @State private var renderCache = ConversationListCache()
-
     var body: some View {
+        let renderCache = store.listCache
         let snapshot = renderCache.snapshot(store: store, options: ListOptions(
             grouping: grouping, sort: sort, filter: filter, query: query, provider: providerFilter,
             host: UUID(uuidString: hostFilterID)), projectSelection: projectScopeID)
         let collapsed = store.collapsedSections
         let collapsedFolders = Dictionary(uniqueKeysWithValues: store.enabledSessions.map { ($0.id, $0.local.collapsedSections) })
         let plan = renderCache.plan(for: snapshot, holding: held, collapsed: collapsed, collapsedFolders: collapsedFolders,
-                                    pinnedLimit: showsAllPinned ? nil : Self.pinnedPreview)
+                                    pinnedLimit: showsAllPinned ? nil : Self.pinnedPreview,
+                                    showsExternalChildren: showsExternalChildren)
         let holder = snapshot.selectionHolder(for: selection?.wrappedValue, in: plan)
 
         TimelineView(.everyMinute) { context in
@@ -160,9 +161,10 @@ struct ConversationListView: View {
         ForEach(block.agents, id: \.key) { agent in
             let details = snapshot.rowDetails[agent.key]!
             row(agent, context: AgentRowContext(now: now, providerMark: details.providerMark,
-                                               showsPin: section.kind != .pinned && details.isPinned,
+                                               showsPin: section.kind != .pinned && section.kind != .externalChildren && details.isPinned,
                                                showsProject: showProject, hostBadge: details.hostBadge,
-                                               subAgents: details.subAgents, parentTitle: details.parentTitle),
+                                               subAgents: details.subAgents, memberHint: details.memberHint,
+                                               title: details.title, activityDate: Date(timeIntervalSince1970: details.activityAt / 1000)),
                 details: details, holdsSelection: agent.ref == holder)
         }
         if section.kind == .pinned && section.agents.count > Self.pinnedPreview {
@@ -231,7 +233,7 @@ struct ConversationListView: View {
         }
         .contextMenu { AgentMenuItems(agent: agent, listDetails: details) }
         // Attached to the row, so it pops from the row rather than floating mid-screen.
-        .confirmationDialog(agent.displayTitle, isPresented: Binding(get: { moreFor?.key == agent.key }, set: { if !$0 { moreFor = nil } }),
+        .confirmationDialog(details.title, isPresented: Binding(get: { moreFor?.key == agent.key }, set: { if !$0 { moreFor = nil } }),
                             titleVisibility: .visible) {
             AgentFolderMenuItems(agent: agent)
             Button("重命名") { actions.renaming = agent }
@@ -253,8 +255,17 @@ struct ConversationListView: View {
     }
 
     private func header(_ section: ListSection, title: String, collapsed: Bool) -> some View {
-        Button {
-            withAnimation(.snappy) { store.setCollapsed(!collapsed, section: section.id) }
+        let external = section.kind == .externalChildren
+        let waiting = external ? section.agents.count { $0.bucket == .needsInput } : 0
+        let running = external ? section.agents.count { $0.bucket != .needsInput && ($0.bucket == .running || $0.isRunning) } : 0
+        return Button {
+            withAnimation(.snappy) {
+                if external {
+                    showsExternalChildren.toggle()
+                } else {
+                    store.setCollapsed(!collapsed, section: section.id)
+                }
+            }
         } label: {
             HStack(spacing: 6) {
                 if section.kind == .pinned {
@@ -263,7 +274,11 @@ struct ConversationListView: View {
                 Text(title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
-                if collapsed {
+                if external {
+                    Text("\(section.agents.count) 个").foregroundStyle(.tertiary)
+                    if running > 0 { Text("\(running) 运行中").foregroundStyle(AgentCue.working.color) }
+                    if waiting > 0 { Text("\(waiting) 待处理").foregroundStyle(AgentCue.needsInput.color) }
+                } else if collapsed {
                     Text("\(section.projectRowCount ?? section.agents.count)")
                         .font(.subheadline)
                         .foregroundStyle(.tertiary)
@@ -279,6 +294,10 @@ struct ConversationListView: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text(title), isEnabled: external)
+        .accessibilityValue(Text([collapsed ? "已折叠" : "已展开", "\(section.agents.count) 个",
+                                  running > 0 ? "\(running) 运行中" : nil, waiting > 0 ? "\(waiting) 待处理" : nil]
+            .compactMap { $0 }.joined(separator: "，")), isEnabled: external)
         .contextMenu {
             // Project sections are per host; the raw key and host come from their members.
             if case .project = section.kind, let first = section.projectAnchor ?? section.agents.first, let host = first.hostID {

@@ -498,15 +498,8 @@ public final class AppStore {
     /// Live, unarchived conversations from every enabled host, each carrying its host id.
     public var allAgents: [AgentSummary] { enabledSessions.flatMap { $0.agents.values } }
 
-    /// Who started whom, among the loaded conversations of every enabled host (build once per view update).
-    public var subAgents: SubAgentFamily { SubAgentFamily(allAgents) }
-
-    /// What each row of the plain list holds (sub-agents, and the rest of its workspace), hidden
-    /// conversations left out as the list leaves them, for a conversation's list of what it holds.
-    public var folded: SubAgentFamily {
-        let hidden = hiddenKeys
-        return ListArrangement.family(allAgents, options: ListOptions(hiddenAgents: hidden.agents, hiddenProjects: hidden.projects))
-    }
+    @ObservationIgnored package let listCache = ConversationListCache()
+    public var folded: SubAgentFamily { listCache.family(store: self) }
 
     /// Archived conversations shown for pinned workspaces with nothing live listed (see `HostSession.pinnedStandIns`).
     public var pinnedStandIns: [AgentSummary] { enabledSessions.flatMap(\.pinnedStandIns) }

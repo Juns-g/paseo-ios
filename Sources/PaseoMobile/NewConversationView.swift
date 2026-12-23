@@ -171,6 +171,8 @@ struct NewConversationView: View {
     /// "要做点什么？" with the project under it; tapping the project picks another.
     private func intro(_ projects: [ProjectInfo]) -> some View {
         let project = projects.first { $0.id == projectID }
+        let titles = ProjectInfo.menuTitles(for: projects)
+        let title = project.flatMap { titles[$0.id] }
         return VStack(spacing: 10) {
             Image(systemName: "sparkles")
                 .font(.system(size: 40))
@@ -184,7 +186,7 @@ struct NewConversationView: View {
                 Picker("项目", selection: $projectID) {
                     if canStandalone { Text("无项目").tag(nil as String?) }
                     ForEach(projects) { project in
-                        Text(project.name).tag(Optional(project.id))
+                        Text(titles[project.id] ?? project.name).tag(Optional(project.id))
                     }
                 }
             } label: {
@@ -196,7 +198,7 @@ struct NewConversationView: View {
                 .font(.body.weight(.medium))
                 .foregroundStyle(.secondary)
             }
-            .accessibilityLabel("项目：\(project?.name ?? (canStandalone ? "无项目" : "未选择"))")
+            .accessibilityLabel("项目：\(title ?? (canStandalone ? "无项目" : "未选择"))")
             WorkspacePicker(hostID: hostID, project: project, selection: $workspace)
             if let project {
                 Text(PathDisplay.abbreviated(project.path))
@@ -415,15 +417,9 @@ struct NewConversationView: View {
 
     /// The requested project, else the project of the most recently updated conversation, else the first.
     private func defaultProject(in projects: [ProjectInfo]) -> ProjectInfo? {
-        if let key = request.projectKey, let project = projects.first(where: { $0.key == key }) {
-            return project
-        }
-        if let latest = session?.agents.values.max(by: { $0.updatedAt < $1.updatedAt }),
-           let project = projects.first(where: { $0.key == latest.projectKey })
-            ?? projects.first(where: { $0.name == latest.projectName }) {
-            return project
-        }
-        return projects.first
+        guard let session else { return projects.first }
+        return ProjectInfo.defaultSelection(in: projects, agents: session.agents.values,
+                                            on: session.id, projectKey: request.projectKey)
     }
 
     /// Providers can still be starting up; retry a few times until some are usable.

@@ -76,6 +76,7 @@ private struct SubAgentsSheet: View {
     var body: some View {
         let family = store.folded
         let children = family.children(of: parent)
+        let badges = store.hostBadges
         let session = store.session(for: parent)
         let bases = session?.providerBases ?? [:]
         let native = session?.providerChildren[parent.id]
@@ -91,9 +92,13 @@ private struct SubAgentsSheet: View {
                             dismiss()
                             router.push(ref)
                         } label: {
-                            let mark = ModelReference.mark(provider: child.provider, baseProvider: bases[child.provider], model: child.model)
+                            let base = store.session(for: child)?.providerBases[child.provider]
+                            let mark = ModelReference.mark(provider: child.provider, baseProvider: base, model: child.model)
+                            let badge = child.hostID != parent.hostID ? child.hostID.flatMap { badges[$0] } : nil
                             AgentRow(agent: child, context: AgentRowContext(now: context.date, providerMark: mark,
-                                                                            showsPin: false, showsProject: false))
+                                                                            showsPin: false, showsProject: false,
+                                                                            hostBadge: badge, memberHint: family.memberHint(of: child),
+                                                                            title: family.title(of: child)))
                                 .contentShape(.rect)
                         }
                         .buttonStyle(.plain)
@@ -279,13 +284,15 @@ struct ParentAgentPill: View {
     @Environment(Router.self) private var router
 
     var body: some View {
-        if let parent = store.subAgents.parent(of: agent), let ref = parent.ref {
+        let family = store.folded
+        if let parent = family.parent(of: agent), let ref = parent.ref {
+            let title = family.title(of: parent)
             Button {
                 router.back(to: ref)
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.turn.left.up")
-                    Text("来自：\(parent.displayTitle)")
+                    Text("来自：\(title)")
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
@@ -300,7 +307,7 @@ struct ParentAgentPill: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 4)
             .readableColumn()
-            .accessibilityLabel("来自 \(parent.displayTitle)，打开上级会话")
+            .accessibilityLabel("来自 \(title)，打开上级会话")
         }
     }
 }

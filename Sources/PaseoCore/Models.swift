@@ -289,7 +289,7 @@ public struct AgentSummary: Codable, Hashable, Sendable, Identifiable {
     public var branch: String?
     /// The user's tags; Paseo's own `paseo.*` bookkeeping labels are left out.
     public var labels: [String: String]
-    /// The agent that started this one, on the same host (`paseo.parent-agent-id`, see `ParentLink`).
+    /// The agent that started this one, qualified by `parentServerId` when present.
     public var parentAgentId: String?
     /// "finished", "error" or "permission" while the agent wants the user's attention.
     public var attentionReason: String?
@@ -322,10 +322,15 @@ public struct AgentSummary: Codable, Hashable, Sendable, Identifiable {
     /// The Paseo title, as the official app shows it: the workspace's name (its generated or
     /// user-set title), else the agent's own title, which is usually its first prompt.
     public var displayTitle: String {
-        // A sub-agent shares its parent's workspace, so its own title tells it apart.
-        let order = isSubAgent ? [title, workspaceName] : [workspaceName, title]
-        let name = order.lazy.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
-        return name.map(TitleText.compact) ?? "未命名会话"
+        if !isSubAgent, let name = workspaceName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return TitleText.compact(name)
+        }
+        return ownTitle
+    }
+
+    var ownTitle: String {
+        guard let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return "未命名会话" }
+        return TitleText.compact(title)
     }
 
     /// One line of what the conversation is about (the agent's title / first prompt),
@@ -337,9 +342,7 @@ public struct AgentSummary: Codable, Hashable, Sendable, Identifiable {
     }
     public var updatedDate: Date { Date(timeIntervalSince1970: updatedAt / 1000) }
     public var isArchived: Bool { archivedAt != nil }
-    /// Started by another agent on this host (Paseo's `paseo.parent-agent-id` label; a parent on
-    /// another daemon doesn't count, as in the official app).
-    public var isSubAgent: Bool { !(parentAgentId ?? "").isEmpty }
+    public var isSubAgent: Bool { parentAgentId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }
     public var isRunning: Bool { status == "running" }
     /// Finished or failed since the user last looked.
     public var isUnread: Bool { bucket == .attention || attentionReason == "finished" || attentionReason == "error" }

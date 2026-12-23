@@ -7,7 +7,7 @@ import { DaemonClient, DaemonHelloRejectedError, supportsUsageReports } from "@g
 import { isRelayClientWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
 import { parseHostTarget } from "@getpaseo/protocol/host-target";
 import { deriveAgentStateBucket } from "@getpaseo/protocol/agent-state-bucket";
-import { getParentAddressFromLabels, PARENT_SERVER_ID_LABEL } from "@getpaseo/protocol/agent-labels";
+import { parentOf } from "./parent-link";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 
 declare const __SDK_VERSION__: string;
@@ -144,22 +144,6 @@ function summarize({ agent, project }: Entry, remember = true) {
       agent.capabilities?.supportsRewindFiles ? "files" : null,
       agent.capabilities?.supportsRewindBoth ? "both" : null,
     ].filter(Boolean),
-  };
-}
-
-/**
- * The parent, as the official app derives it (`normalizeAgentSnapshot`): the trimmed
- * `paseo.parent-agent-id` label, only when its server label is absent or names this daemon. A
- * `parentAgentId` field, should a daemon ever send one, is the fallback.
- */
-function parentOf(agent: any, labels: Record<string, string>) {
-  const serverId: string = client?.getLastServerInfoMessage()?.serverId ?? "";
-  const parent = getParentAddressFromLabels(labels, serverId);
-  const wire = typeof agent.parentAgentId === "string" && agent.parentAgentId.trim() ? agent.parentAgentId.trim() : null;
-  const serverLabel = labels[PARENT_SERVER_ID_LABEL];
-  return {
-    parentAgentId: parent ? (parent.serverId === serverId ? parent.agentId : null) : wire,
-    parentServerId: typeof serverLabel === "string" && serverLabel.trim() ? serverLabel.trim() : null,
   };
 }
 

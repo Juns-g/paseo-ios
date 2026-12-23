@@ -90,25 +90,27 @@ private func conversation(_ id: String, host: UUID, project: String? = "project-
     let sibling = conversation("task-b", host: host, at: 30, folder: folder)
     let hidden = conversation("task-c", host: host, workspace: "workspace-hidden", at: 1, folder: renamed)
     let loose = conversation("task-d", host: host, at: 25)
-    var different = conversation("task-e", host: host, at: 10, folder: otherFolder)
-    different.parentAgentId = lead.id
+    var explicit = conversation("task-e", host: host, at: 10, folder: otherFolder)
+    explicit.parentAgentId = lead.id
+    let different = conversation("task-g", host: host, at: 9, folder: otherFolder)
     let pinned = conversation("task-f", host: host, workspace: "workspace-pinned", at: 40, folder: folder)
-    let agents = [lead, sibling, hidden, loose, different, pinned]
+    let agents = [lead, sibling, hidden, loose, explicit, different, pinned]
     let options = ListOptions(hiddenAgents: [hidden.key], project: lead.scopedProjectKey)
     let family = ListArrangement.family(agents, options: options)
     #expect(family.holder(of: sibling)?.key == lead.key)
-    #expect(family.holder(of: loose) == nil && family.holder(of: different) == nil)
+    #expect(family.holder(of: loose)?.key == lead.key)
+    #expect(family.holder(of: explicit)?.key == lead.key && family.holder(of: different) == nil)
     let pin = try #require(pinned.pinKey)
     let sections = ListArrangement.sections(agents, pinnedAt: [pin: 1], options: options)
-    #expect(sections.map(\.title) == ["置顶", "Renamed", "Other", "已完成"])
-    #expect(sections.flatMap(\.agents).map(\.id) == ["task-f", "task-a", "task-e", "task-d"])
+    #expect(sections.map(\.title) == ["置顶", "Renamed", "Other"])
+    #expect(sections.flatMap(\.agents).map(\.id) == ["task-f", "task-a", "task-g"])
     var filtered = options
     filtered.query = "task-a"
     #expect(ListArrangement.sections(agents, pinnedAt: [pin: 1], options: filtered).map(\.title) == ["Renamed"])
     var grouped = options
     grouped.grouping = .project
     let projectSections = ListArrangement.sections(agents, pinnedAt: [pin: 1], options: grouped)
-    #expect(projectSections.map(\.title) == ["置顶", "Demo", "Renamed", "Other", ""])
+    #expect(projectSections.map(\.title) == ["置顶", "Demo", "Renamed", "Other"])
     #expect(projectSections[2].parentSectionID == projectSections[1].id)
     #expect(projectSections.flatMap(\.agents) == sections.flatMap(\.agents))
 }

@@ -129,6 +129,10 @@ private final class BridgeFixture: @unchecked Sendable {
         fixtureAgent("task-other", fixtureFolder, "project-b"),
         fixtureAgent("task-standalone", fixtureFolder, null),
     ];
+    fixtureEntries.find(e => e.agent.id === "task-other").agent.labels = {
+        "paseo.parent-agent-id": "remote-parent", "paseo.parent-server-id": "remote-server",
+        "collab.by": "lower-priority", "collab.server": "fixture", parent_agent: "legacy",
+    };
     function folderUpdate(entry) {
         if (fixtureDirectory !== null && !entry.agent.archivedAt) {
             fixtureSession(fixtureDirectory, "agent_update", {
@@ -777,6 +781,8 @@ func bridgeDirectoryPreviewsOnlyOnAnUncachedColdStart(swiftHasRows: Bool) async 
     let loaded = try await fixture.directoryEvents()
     #expect(loaded.map(\.reset) == (swiftHasRows ? [true] : [false, true]))
     #expect(loaded.last?.agents.map(\.id) == ["task-b", "task-c", "task-other", "task-standalone"])
+    let remoteChild = try #require(loaded.last?.agents.first { $0.id == "task-other" })
+    #expect(remoteChild.parentAgentId == "remote-parent" && remoteChild.parentServerId == "remote-server")
 
     let refreshed: FixtureList = try await fixture.call("listAgents")
     #expect(refreshed.count == 4)
@@ -790,7 +796,11 @@ func bridgeDirectoryPreviewsOnlyOnAnUncachedColdStart(swiftHasRows: Bool) async 
     // A replacement client starts without any JSC visibility history, just like a route switch.
     let _: ServerInfo = try await fixture.request("connect", connect)
     let _: FixtureList = try await fixture.request("listAgents", #"{"hasVisibleAgents":true}"#)
-    #expect(try await fixture.directoryEvents().dropFirst(loaded.count).map(\.reset) == [true, true, true])
+    let reloaded = try await fixture.directoryEvents().dropFirst(loaded.count)
+    #expect(reloaded.map(\.reset) == [true, true, true])
+    #expect(reloaded.allSatisfy { event in
+        event.agents.contains { $0.id == "task-other" && $0.parentAgentId == "remote-parent" && $0.parentServerId == "remote-server" }
+    })
 }
 
 @Test func bridgeDirectoryKeepsLiveEventsAndExactDetailAcrossWarmPages() async throws {

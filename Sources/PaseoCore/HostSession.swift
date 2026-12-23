@@ -758,9 +758,6 @@ public final class HostSession {
     private func stamped(_ agent: AgentSummary) -> AgentSummary {
         var agent = seen.apply(agent)
         agent.hostID = host.id
-        // The bridge already applies this; agents cached by older builds (untrimmed, no server check) get it here.
-        agent.parentAgentId = ParentLink.parentID(agentLabel: agent.parentAgentId, serverLabel: agent.parentServerId,
-                                                  hostServerId: server?.serverId ?? host.serverId)
         return agent
     }
 

@@ -21,6 +21,41 @@ private func ids(_ sections: [ListSection]) -> [String] {
     sections.map { "\($0.id)=\($0.agents.map(\.id).joined(separator: ","))" }
 }
 
+@Test func newConversationUsesNewestMatchingActiveAliasOnTheSelectedHost() {
+    let first = ProjectInfo(id: "old", key: "p1", name: "Atlas", path: "/Users/fixture/old/Atlas", kind: "git")
+    let second = ProjectInfo(id: "current", key: "p1", name: "Atlas", path: "/Users/fixture/current/Atlas/", kind: "git")
+    let other = ProjectInfo(id: "other", key: "p2", name: "Demo", path: "/demo", kind: "git")
+    let projects = [first, second, other]
+    var recent = agent("recent", updated: 10)
+    recent.cwd = "/Users/fixture/current/Atlas///"
+    var unmatched = agent("worktree", updated: 20)
+    unmatched.cwd = "/Users/fixture/current/./Atlas"
+    var archived = agent("archived", updated: 30)
+    archived.cwd = first.path
+    archived.archivedAt = 31
+    var remote = agent("remote", host: mini, updated: 40)
+    remote.cwd = first.path
+    let agents = [recent, unmatched, archived, remote]
+    for key in ["p1", "missing", nil] {
+        #expect(ProjectInfo.defaultSelection(in: projects, agents: agents, on: mac, projectKey: key) == second)
+    }
+    #expect(ProjectInfo.defaultSelection(in: projects, agents: agents, on: mini, projectKey: "p1") == first)
+    #expect(ProjectInfo.defaultSelection(in: projects, agents: [unmatched], on: mac, projectKey: "p1") == first)
+    #expect(ProjectInfo.defaultSelection(in: projects, agents: [archived], on: mac, projectKey: nil) == first)
+    #expect(ProjectInfo.defaultSelection(in: projects, agents: agents, on: mac, projectKey: "p2") == other)
+    #expect(ProjectInfo.defaultSelection(in: [], agents: agents, on: mac, projectKey: nil) == nil)
+    #expect(ProjectInfo.menuTitles(for: projects) == ["old": "Atlas · ~/old/Atlas", "current": "Atlas · ~/current/Atlas/", "other": "Demo"])
+}
+
+@Test func newConversationPreservesRootAndLegacyProjectNameFallback() {
+    let first = ProjectInfo(id: "other", key: nil, name: "Other", path: "/other", kind: "directory")
+    let root = ProjectInfo(id: "root", key: nil, name: "P1", path: "/", kind: "directory")
+    let sibling = ProjectInfo(id: "sibling", key: nil, name: "P1", path: "/other/P1", kind: "directory")
+    var recent = agent("recent", updated: 10)
+    recent.cwd = "///"
+    #expect(ProjectInfo.defaultSelection(in: [first, sibling, root], agents: [recent], on: mac, projectKey: nil) == root)
+}
+
 @Test func aProjectScopeKeepsOnlyThatProjectAcrossEverySection() {
     let agents = [
         agent("a", project: "p1", bucket: .running, updated: 50), agent("b", project: "p2", bucket: .running, updated: 40),

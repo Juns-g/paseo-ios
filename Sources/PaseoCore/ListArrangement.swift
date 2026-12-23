@@ -61,6 +61,7 @@ public struct ListSection: Identifiable, Equatable, Sendable {
         /// Everything else (`.live` grouping).
         case finished
         case all
+        case externalChildren
     }
 
     public var id: String
@@ -71,6 +72,8 @@ public struct ListSection: Identifiable, Equatable, Sendable {
     /// Project headers can precede folder sections and therefore have no rows of their own.
     public var projectAnchor: AgentSummary? = nil
     public var projectRowCount: Int? = nil
+
+    package static let externalChildrenID = "external-children"
 }
 
 package struct ListRenderSection: Identifiable {
@@ -89,27 +92,42 @@ public enum ListArrangement {
     /// section. Every section, pinned included, follows the chosen sort, so times read in
     /// order. The archived filter has no pinned section. Agents from several hosts merge into
     /// one list; `pinnedAt` is keyed by `AgentSummary.pinKey` (the host-scoped workspace id).
-    /// Sub-agents fold under their parent, and a workspace's conversations under its newest (see
-    /// `family`), so counts are of top-level rows.
+    /// Sub-agents and workspace members fold into the holding row when the plain list is shown.
     public static func sections(_ agents: some Collection<AgentSummary>, pinnedAt: [String: Double], options: ListOptions,
-                                folderSource: [AgentSummary]? = nil) -> [ListSection] {
+                                folderSource: [AgentSummary]? = nil, serverIDs: [UUID: String] = [:]) -> [ListSection] {
         let showsFolders = options.grouping != .status || options.project != nil
         let folders = showsFolders ? AgentFolderGroup.resolve(folderSource ?? Array(agents)) : [:]
-        return arrange(agents, pinnedAt: pinnedAt, options: options, folders: folders).sections
+        return arrange(agents, pinnedAt: pinnedAt, options: options, folders: folders,
+                       family: family(agents, options: options, serverIDs: serverIDs))
     }
 
     static func arrange(_ agents: some Collection<AgentSummary>, pinnedAt: [String: Double], options: ListOptions,
-                        folders: [AgentFolderKey: AgentFolderGroup]) -> (sections: [ListSection], family: SubAgentFamily) {
+                        folders: [AgentFolderKey: AgentFolderGroup], family: SubAgentFamily) -> [ListSection] {
         let query = options.query.trimmingCharacters(in: .whitespaces)
-        let listed = agents.filter { isListed($0, options) }
-        let family = family(of: listed, options: options)
-        let visible = listed.filter { agent in
-            matches(agent, options.filter)
-                && (query.isEmpty || matches(agent, query: query))
-                && (!folds(options) || family.holder(of: agent) == nil)
+        let folding = folds(options)
+        var visible: [AgentSummary] = []
+        var external: [AgentSummary] = []
+        for agent in agents where isListed(agent, options) && matches(agent, options.filter) {
+            if folding {
+                switch family.placement(of: agent, isInScope: { isListed($0, options) }) {
+                case .main: visible.append(agent)
+                case .external: external.append(agent)
+                case .folded: break
+                }
+            } else if query.isEmpty || matches(agent, query: query, family: family) {
+                visible.append(agent)
+            }
+        }
+        let activity: (AgentSummary) -> Double = { folding ? family.updatedAt(of: $0) : $0.updatedAt }
+        let bucket: (AgentSummary) -> StatusBucket = { agent in
+            guard folding, let rollup = family.rollup(of: agent) else { return agent.bucket }
+            if rollup.needsInput > 0 { return .needsInput }
+            if rollup.running > 0 && (agent.bucket == .done || agent.bucket == .attention) { return .running }
+            return agent.bucket
         }
         var sections: [ListSection] = []
-        let sorted = visible.sorted(by: comparator(options.sort))
+        let sort = comparator(options.sort, activity: activity, bucket: bucket, title: family.title)
+        let sorted = visible.sorted(by: sort)
         let isPinned = { (agent: AgentSummary) in
             options.filter != .archived && agent.pinKey.map { pinnedAt[$0] != nil } == true
         }
@@ -145,12 +163,13 @@ public enum ListArrangement {
         case .none:
             if !ordered.isEmpty { sections.append(ListSection(id: "all", kind: .all, title: "全部", agents: ordered)) }
         case .live:
+            let isLive = { bucket($0) == .running || bucket($0) == .needsInput }
             let live = ordered.filter(isLive)
             let finished = ordered.filter { !isLive($0) }
             if !live.isEmpty { sections.append(ListSection(id: "live", kind: .live, title: "进行中", agents: live)) }
             if !finished.isEmpty { sections.append(ListSection(id: "finished", kind: .finished, title: "已完成", agents: finished)) }
         case .status:
-            let groups = Dictionary(grouping: ordered, by: \.bucket)
+            let groups = Dictionary(grouping: ordered, by: bucket)
             for bucket in statusOrder {
                 if let members = groups[bucket] {
                     sections.append(ListSection(id: "status:\(bucket.rawValue)", kind: .status(bucket), title: title(for: bucket), agents: members))
@@ -188,25 +207,20 @@ public enum ListArrangement {
                 }
             }
         }
-        return (sections, family)
+        if !external.isEmpty {
+            sections.append(ListSection(id: ListSection.externalChildrenID, kind: .externalChildren,
+                                        title: "外部子任务", agents: external.sorted(by: sort)))
+        }
+        return sections
     }
 
-    /// Who holds whom among the conversations a list shows, for its rows' roll-ups. The plain list (no
-    /// search, no filter) leaves out a sub-agent whose parent is itself one of its rows, and (without a
-    /// provider filter either) a conversation whose workspace has a newer one there; that row's
-    /// conversation lists them.
-    /// Searching and filtering show matching members as rows of their own, so one that works or waits
-    /// is never buried. A child whose parent isn't there (archived, past the listed pages, hidden or
-    /// filtered out) stays a row too.
-    public static func family(_ agents: some Collection<AgentSummary>, options: ListOptions) -> SubAgentFamily {
-        family(of: agents.filter { isListed($0, options) }, options: options)
+    public static func family(_ agents: some Collection<AgentSummary>, options: ListOptions,
+                              serverIDs: [UUID: String] = [:]) -> SubAgentFamily {
+        SubAgentFamily(agents.filter { !options.hiddenAgents.contains($0.key) && !options.hiddenProjects.contains($0.scopedProjectKey) },
+                       foldsWorkspaces: true, respectsFolders: true, serverIDs: serverIDs)
     }
 
-    private static func family(of listed: [AgentSummary], options: ListOptions) -> SubAgentFamily {
-        SubAgentFamily(listed, foldsWorkspaces: folds(options) && options.provider == nil, respectsFolders: true)
-    }
-
-    private static func folds(_ options: ListOptions) -> Bool {
+    static func folds(_ options: ListOptions) -> Bool {
         options.filter == .all && options.query.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
@@ -236,7 +250,7 @@ public enum ListArrangement {
             if sections[..<index].contains(where: { $0.kind == .live }) { return section.title }
             return index > 0 ? "最近" : nil
         case .projectLoose: return nil
-        case .pinned, .project, .folder, .status, .live:
+        case .pinned, .project, .folder, .status, .live, .externalChildren:
             return section.title
         }
     }
@@ -244,12 +258,15 @@ public enum ListArrangement {
     /// Translate logical sections into list rows and native sections. A title with no visible
     /// members is a regular control row, so the plain list never pins an empty section.
     package static func renderPlan(_ sections: [ListSection], collapsed: Set<String>,
-                                   collapsedFolders: [UUID: Set<String>], pinnedLimit: Int?) -> [ListRenderSection] {
+                                   collapsedFolders: [UUID: Set<String>], pinnedLimit: Int?,
+                                   showsExternalChildren: Bool = false) -> [ListRenderSection] {
         sections.enumerated().compactMap { index, section in
             if let parent = section.parentSectionID, collapsed.contains(parent) { return nil }
             let isCollapsed: Bool
             if case .folder(let group) = section.kind {
                 isCollapsed = group.key.hostID.flatMap { collapsedFolders[$0]?.contains(section.id) } ?? false
+            } else if section.kind == .externalChildren {
+                isCollapsed = !showsExternalChildren
             } else {
                 isCollapsed = collapsed.contains(section.id)
             }
@@ -284,8 +301,8 @@ public enum ListArrangement {
         }
     }
 
-    private static func matches(_ agent: AgentSummary, query: String) -> Bool {
-        let fields = [agent.title, agent.projectName, agent.workspaceName, agent.branch, agent.provider]
+    private static func matches(_ agent: AgentSummary, query: String, family: SubAgentFamily) -> Bool {
+        let fields = [agent.title, family.title(of: agent), agent.projectName, agent.branch, agent.provider]
             .compactMap { $0 } + agent.labelTexts
         return fields.contains { $0.localizedStandardContains(query) }
     }
@@ -297,11 +314,12 @@ public enum ListArrangement {
     public static func holding(_ fresh: [ListSection], in held: [ListSection]) -> [ListSection] {
         var latest: [String: AgentSummary] = [:]
         for section in fresh { for agent in section.agents { latest[agent.key] = agent } }
-        let heldKeys = Set(held.flatMap { $0.agents.map(\.key) })
+        let external = fresh.last.flatMap { $0.kind == .externalChildren ? $0 : nil }
+        let externalKeys = Set(external?.agents.map(\.key) ?? [])
         let latestSections = Dictionary(uniqueKeysWithValues: fresh.map { ($0.id, $0) })
-        let kept = held.map { section in
+        let kept = held.filter { $0.kind != .externalChildren }.map { section in
             var kept = latestSections[section.id] ?? section
-            kept.agents = section.agents.compactMap { latest[$0.key] }
+            kept.agents = section.agents.compactMap { externalKeys.contains($0.key) ? nil : latest[$0.key] }
             // The project may have become a loose-only section in fresh while a held dialog
             // still anchors its rows under the old folder. Keep the project's control reachable.
             if let anchor = section.projectAnchor, kept.projectAnchor == nil {
@@ -310,12 +328,13 @@ public enum ListArrangement {
             }
             return kept
         }
+        let heldKeys = Set(kept.flatMap { $0.agents.map(\.key) })
         let parents = Set(kept.filter { !$0.agents.isEmpty }.compactMap(\.parentSectionID))
         var result = kept.filter { section in
             !section.agents.isEmpty || latestSections[section.id]?.agents.isEmpty == true || parents.contains(section.id)
         }
         var indices = Dictionary(uniqueKeysWithValues: result.enumerated().map { ($1.id, $0) })
-        for section in fresh {
+        for section in fresh where section.kind != .externalChildren {
             let arrived = section.agents.filter { !heldKeys.contains($0.key) }
             if let index = indices[section.id] {
                 result[index].agents += arrived
@@ -326,25 +345,32 @@ public enum ListArrangement {
                 result.append(added)
             }
         }
+        if let external { result.append(external) }
         return result
     }
 
-    private static func comparator(_ sort: ListOptions.Sort) -> (AgentSummary, AgentSummary) -> Bool {
+    private static func comparator(_ sort: ListOptions.Sort, activity: @escaping (AgentSummary) -> Double,
+                                   bucket: @escaping (AgentSummary) -> StatusBucket,
+                                   title: @escaping (AgentSummary) -> String) -> (AgentSummary, AgentSummary) -> Bool {
+        let byActivity: (AgentSummary, AgentSummary) -> Bool = { lhs, rhs in
+            let left = activity(lhs), right = activity(rhs)
+            return left == right ? lhs.key < rhs.key : left > right
+        }
         switch sort {
         case .activity:
-            return { lhs, rhs in lhs.updatedAt == rhs.updatedAt ? lhs.key < rhs.key : lhs.updatedAt > rhs.updatedAt }
+            return byActivity
         case .created:
             return { lhs, rhs in lhs.createdAt == rhs.createdAt ? lhs.key < rhs.key : lhs.createdAt > rhs.createdAt }
         case .name:
             return { lhs, rhs in
-                let comparison = lhs.displayTitle.localizedStandardCompare(rhs.displayTitle)
+                let comparison = title(lhs).localizedStandardCompare(title(rhs))
                 return comparison == .orderedSame ? lhs.key < rhs.key : comparison == .orderedAscending
             }
         case .status:
             let rank = Dictionary(uniqueKeysWithValues: statusOrder.enumerated().map { ($1, $0) })
             return { lhs, rhs in
-                if lhs.bucket != rhs.bucket { return rank[lhs.bucket]! < rank[rhs.bucket]! }
-                return lhs.updatedAt == rhs.updatedAt ? lhs.key < rhs.key : lhs.updatedAt > rhs.updatedAt
+                let left = bucket(lhs), right = bucket(rhs)
+                return left == right ? byActivity(lhs, rhs) : rank[left]! < rank[right]!
             }
         }
     }

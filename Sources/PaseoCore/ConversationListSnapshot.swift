@@ -31,7 +31,9 @@ package struct ListRowDetails {
     package let providerMark: String
     package let hostBadge: String?
     package let subAgents: SubAgentFamily.Rollup?
-    package let parentTitle: String?
+    package let title: String
+    package let memberHint: String?
+    package let activityAt: Double
     package let isPinned: Bool
     package let canPin: Bool
     package let canMarkUnread: Bool
@@ -86,12 +88,14 @@ package final class ConversationListSnapshot {
         options.hiddenAgents = directory.hiddenAgents
         options.hiddenProjects = directory.hiddenProjects
         let source = options.filter == .archived ? directory.archived ?? [] : directory.liveAndStandIns
-        let arrangement = ListArrangement.arrange(source, pinnedAt: directory.pins, options: options, folders: directory.folders)
-        sections = arrangement.sections
-        family = arrangement.family
+        let family = directory.family
+        self.family = family
+        sections = ListArrangement.arrange(source, pinnedAt: directory.pins, options: options,
+                                           folders: directory.folders, family: family)
+        let folding = ListArrangement.folds(options)
         rowDetails = Dictionary(sections.flatMap { section in
             section.agents.map { agent in
-                (agent.key, directory.rowDetails(agent, family: arrangement.family, showHost: options.host == nil))
+                (agent.key, directory.rowDetails(agent, folding: folding, showHost: options.host == nil))
             }
         }, uniquingKeysWith: { first, _ in first })
 
@@ -131,9 +135,8 @@ package final class ConversationListPlan {
     }
 }
 
-/// Owned by the list view. A cache hit compares host revisions and view options, without retaining
-/// the host dictionaries or walking them. Source getters run synchronously even on hits, so SwiftUI
-/// registers the dependencies each time it evaluates the view.
+/// Shared by the list and details. The directory is keyed by host inventory and server identity.
+/// Source getters run even on hits so SwiftUI observes inventory and identity changes.
 @MainActor package final class ConversationListCache {
     private var sources: [ListHostSource.Key] = []
     private var directory: ListDirectory?
@@ -147,11 +150,12 @@ package final class ConversationListPlan {
         let collapsed: Set<String>
         let folders: [UUID: Set<String>]
         let pinnedLimit: Int?
+        let showsExternalChildren: Bool
     }
 
     package init() {}
 
-    package func snapshot(store: AppStore, options: ListOptions, projectSelection: String) -> ConversationListSnapshot {
+    private func currentDirectory(_ store: AppStore) -> ListDirectory {
         let sessions = store.sessions
         let input = store.enabledHosts.map { ListHostSource(host: $0, session: sessions[$0.id]) }
         let keys = input.map(\.key)
@@ -162,7 +166,13 @@ package final class ConversationListPlan {
             projection = nil
             rendering = nil
         }
-        let directory = directory!
+        return directory!
+    }
+
+    func family(store: AppStore) -> SubAgentFamily { currentDirectory(store).family }
+
+    package func snapshot(store: AppStore, options: ListOptions, projectSelection: String) -> ConversationListSnapshot {
+        let directory = currentDirectory(store)
         var options = options
         options.query = options.query.trimmingCharacters(in: .whitespaces)
         if let host = options.host, directory.hostNames[host] == nil { options.host = nil }
@@ -172,7 +182,8 @@ package final class ConversationListPlan {
         if catalog == nil || catalog?.host != options.host {
             let projects = ProjectScope.projects(directory.liveAndStandIns, pinnedAt: directory.pins,
                                                  options: .init(host: options.host, hiddenAgents: directory.hiddenAgents,
-                                                                hiddenProjects: directory.hiddenProjects))
+                                                                hiddenProjects: directory.hiddenProjects),
+                                                 family: directory.family)
             catalog = (options.host, projects)
         }
         let snapshot = ConversationListSnapshot(directory: directory, projects: catalog!.projects,
@@ -184,13 +195,15 @@ package final class ConversationListPlan {
 
     package func plan(for snapshot: ConversationListSnapshot, holding held: ConversationListSnapshot?,
                       collapsed: Set<String>, collapsedFolders: [UUID: Set<String>],
-                      pinnedLimit: Int?) -> ConversationListPlan {
+                      pinnedLimit: Int?, showsExternalChildren: Bool = false) -> ConversationListPlan {
         let key = PlanKey(snapshot: ObjectIdentifier(snapshot), held: held.map(ObjectIdentifier.init),
-                          collapsed: collapsed, folders: collapsedFolders, pinnedLimit: pinnedLimit)
+                          collapsed: collapsed, folders: collapsedFolders, pinnedLimit: pinnedLimit,
+                          showsExternalChildren: showsExternalChildren)
         if let rendering, rendering.key == key { return rendering.plan }
         let sections = held.map { ListArrangement.holding(snapshot.sections, in: $0.sections) } ?? snapshot.sections
         let plan = ConversationListPlan(ListArrangement.renderPlan(sections, collapsed: collapsed,
-                                                                  collapsedFolders: collapsedFolders, pinnedLimit: pinnedLimit))
+                                                                  collapsedFolders: collapsedFolders, pinnedLimit: pinnedLimit,
+                                                                  showsExternalChildren: showsExternalChildren))
         rendering = (key, plan)
         return plan
     }
@@ -202,6 +215,7 @@ package final class ConversationListPlan {
         let name: String
         let session: UUID?
         let revision: Int?
+        let serverID: String?
         let canPin: Bool
         let canMarkUnread: Bool
     }
@@ -225,6 +239,7 @@ package final class ConversationListPlan {
         hidden = session?.hiddenForList
         let server = session?.server
         key = Key(id: host.id, name: host.name, session: session?.listIdentity, revision: session?.listRevision,
+                  serverID: server?.serverId ?? session?.host.serverId ?? host.serverId,
                   canPin: server?.canPin == true, canMarkUnread: server?.canMarkUnread == true)
     }
 }
@@ -254,7 +269,7 @@ package final class ConversationListPlan {
     var folders: [AgentFolderKey: AgentFolderGroup] = [:]
     var providers: Set<String> = []
     var providerMarks: [MarkScope: [String: String]] = [:]
-    private var liveByKey: [String: AgentSummary] = [:]
+    private(set) var family = SubAgentFamily([AgentSummary]())
     private var workspaceCounts: [String: Int] = [:]
     private var hostBadges: [UUID: String] = [:]
     private var marks: [UUID: [ProviderModel: String]] = [:]
@@ -294,7 +309,6 @@ package final class ConversationListPlan {
             var listedWorkspaces: Set<String> = []
             for agent in source.live.values {
                 liveAndStandIns.append(agent)
-                liveByKey[agent.key] = agent
                 if let workspace = agent.workspaceId, let pinKey = agent.pinKey {
                     listedWorkspaces.insert(workspace)
                     workspaceCounts[pinKey, default: 0] += 1
@@ -319,6 +333,12 @@ package final class ConversationListPlan {
             marks[host] = hostMarks
         }
         folders = AgentFolderGroup.resolve(folderSource)
+        let serverIDs = Dictionary(uniqueKeysWithValues: sources.compactMap { source in
+            source.key.serverID.map { (source.key.id, $0) }
+        })
+        family = ListArrangement.family(liveAndStandIns + (archived ?? []),
+                                        options: .init(hiddenAgents: hiddenAgents, hiddenProjects: hiddenProjects),
+                                        serverIDs: serverIDs)
     }
 
     private mutating func record(_ mark: String, provider: String, scope: MarkScope) {
@@ -327,14 +347,14 @@ package final class ConversationListPlan {
         else if existing != mark { providerMarks[scope]?[provider] = ModelReference.mark(provider: provider) }
     }
 
-    func rowDetails(_ agent: AgentSummary, family: SubAgentFamily, showHost: Bool) -> ListRowDetails {
+    func rowDetails(_ agent: AgentSummary, folding: Bool, showHost: Bool) -> ListRowDetails {
         let host = agent.hostID
-        let parentKey = SubAgentFamily.parentKey(of: agent)
-        let parent = parentKey == agent.key ? nil : parentKey.flatMap { liveByKey[$0] }
         let mark = host.flatMap { marks[$0]?[ProviderModel(agent)] }
             ?? ModelReference.mark(provider: agent.provider, model: agent.model)
         return ListRowDetails(providerMark: mark, hostBadge: showHost ? host.flatMap { hostBadges[$0] } : nil,
-                              subAgents: family.rollup(of: agent), parentTitle: parent?.displayTitle,
+                              subAgents: family.rollup(of: agent), title: family.title(of: agent),
+                              memberHint: family.memberHint(of: agent),
+                              activityAt: folding ? family.updatedAt(of: agent) : agent.updatedAt,
                               isPinned: agent.pinKey.flatMap { pins[$0] } != nil,
                               canPin: host.map { pinHosts.contains($0) } == true && agent.workspaceId != nil,
                               canMarkUnread: host.map { markUnreadHosts.contains($0) } == true &&

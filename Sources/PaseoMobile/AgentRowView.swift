@@ -14,8 +14,9 @@ struct AgentRowContext: Equatable {
     var hostBadge: String? = nil
     /// A parent row's sub-agents: how many, and how many work or wait.
     var subAgents: SubAgentFamily.Rollup? = nil
-    /// A sub-agent shown as its own row (search, a filter, its parent hidden): its parent's title.
-    var parentTitle: String? = nil
+    var memberHint: String? = nil
+    var title: String? = nil
+    var activityDate: Date? = nil
 }
 
 /// List row metrics in the proportions of Mail and Messages: 10 pt above and below, 3 pt between lines.
@@ -96,7 +97,7 @@ struct AgentRow: View, Equatable {
                 .frame(width: RowMetrics.iconWidth, height: RowMetrics.iconWidth)
             VStack(alignment: .leading, spacing: RowMetrics.lineSpacing) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(TitleText.inlineEmoji(agent.displayTitle))
+                    Text(TitleText.inlineEmoji(context.title ?? agent.displayTitle))
                         .font(.body.weight(.semibold))
                         .lineLimit(1)
                         .layoutPriority(1)
@@ -111,12 +112,12 @@ struct AgentRow: View, Equatable {
                     }
                     Spacer(minLength: 6)
                     // The right edge holds one thing only: the time, or Monocode's "⠹ 运行中".
-                    CueTime(cue: cue, date: agent.updatedDate, now: context.now)
+                    CueTime(cue: cue, date: context.activityDate ?? agent.updatedDate, now: context.now)
                 }
                 // No label chips: the official sidebar leaves agents' key=value labels out of its rows (they
                 // are often other agents' bookkeeping). They stay searchable and are listed in 添加标签.
                 AgentRowMeta(agent: agent, cue: cue, showsProject: context.showsProject, hostBadge: context.hostBadge,
-                             subAgents: context.subAgents, parentTitle: context.parentTitle)
+                             subAgents: context.subAgents, memberHint: context.memberHint)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -135,9 +136,14 @@ struct CompactAgentRow: View, Equatable {
         let cue = AgentCue(agent)
         HStack(spacing: RowMetrics.iconSpacing) {
             AgentMark(provider: context.providerMark, cue: cue)
-            Text(agent.displayTitle)
-                .font(.system(size: 17, weight: cue == .unread ? .semibold : .regular))
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(context.title ?? agent.displayTitle)
+                    .font(.system(size: 17, weight: cue == .unread ? .semibold : .regular))
+                    .lineLimit(1)
+                if let hint = context.memberHint {
+                    Text(hint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
             Spacer(minLength: 6)
             if context.showsPin {
                 Image(systemName: "pin.fill")
@@ -149,7 +155,7 @@ struct CompactAgentRow: View, Equatable {
             if cue == .working {
                 TerminalSpinner().font(.system(size: 13)).foregroundStyle(cue.color)
             }
-            Text(RelativeTime.age(of: agent.updatedDate, now: context.now))
+            Text(RelativeTime.age(of: context.activityDate ?? agent.updatedDate, now: context.now))
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
@@ -222,7 +228,7 @@ private struct AgentRowMeta: View {
     let showsProject: Bool
     let hostBadge: String?
     let subAgents: SubAgentFamily.Rollup?
-    let parentTitle: String?
+    let memberHint: String?
     /// The least a state or "↳ parent" line keeps: one glyph and an ellipsis ("日…"), so it is never cut
     /// mid-glyph without one.
     @ScaledMetric(relativeTo: .subheadline) private var minimumPlace: CGFloat = 32
@@ -233,15 +239,14 @@ private struct AgentRowMeta: View {
         // sub-agent count draw over a cut branch).
         RowMetaLayout(minimumPlace: minimumPlace) {
             if let hostBadge { HostBadge(label: hostBadge).rowMetaRole(.fixed) }
-            if parentTitle == nil, state == nil, let floor = placeFloor {
+            if memberHint == nil, state == nil, let floor = placeFloor {
                 floor.fixedSize().hidden().accessibilityHidden(true).rowMetaRole(.floor)
             }
             Group {
-                if let parentTitle {
-                    // A sub-agent on its own row says whose it is (its branch is its parent's anyway).
-                    let hint = Text(verbatim: "↳ \(parentTitle)")
+                if let memberHint {
+                    let hint = Text(verbatim: memberHint)
                     if let state {
-                        Text("\(Text(state).foregroundStyle(cue.color)) \(Text(verbatim: "·").foregroundStyle(.tertiary)) \(hint)")
+                        Text("\(hint) \(Text(verbatim: "·").foregroundStyle(.tertiary)) \(Text(state).foregroundStyle(cue.color))")
                     } else {
                         hint
                     }
@@ -301,7 +306,7 @@ private struct AgentRowMeta: View {
     }
 }
 
-/// A parent row's sub-agents, short: "↳ 9", "↳ 2 运行中", "↳ 1 待处理", in the colour of the most
+/// A parent row's sub-agents, with the total and current work, in the colour of the most
 /// urgent child. Its own symbol (the "↳" of a child's "↳ parent"), not the branch icon beside it.
 private struct SubAgentCount: View {
     let rollup: SubAgentFamily.Rollup
@@ -315,7 +320,7 @@ private struct SubAgentCount: View {
         .lineLimit(1)
         .fixedSize()
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(rollup.text)
+        .accessibilityLabel(rollup.needsInput > 0 || rollup.running > 0 ? "\(rollup.title)，\(rollup.text)" : rollup.text)
     }
 
     static func color(_ rollup: SubAgentFamily.Rollup) -> Color {

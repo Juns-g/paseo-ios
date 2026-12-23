@@ -1,30 +1,6 @@
-// The parent rule follows paseo/packages/protocol/src/agent-labels.ts (getParentAgentIdFromLabels,
-// getParentAddressFromLabels) and packages/app/src/utils/agent-snapshots.ts (a parent counts only on the
-// same server), Apache-2.0, Copyright (c) 2025-present Mohamed Boudra. The bridge applies the SDK's own
-// helper; this is the same rule for agents read back from the disk cache, and for tests.
 import Foundation
 
-public enum ParentLink {
-    public static let agentLabel = "paseo.parent-agent-id"
-    public static let serverLabel = "paseo.parent-server-id"
-
-    /// The parent agent id when it lives on this host: the label trimmed (empty means none); an absent
-    /// or empty server label means the same host; a server label naming another daemon is not a parent here.
-    public static func parentID(agentLabel: String?, serverLabel: String?, hostServerId: String?) -> String? {
-        guard let id = agentLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else { return nil }
-        guard let server = serverLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !server.isEmpty else { return id }
-        return server == hostServerId ? id : nil
-    }
-}
-
-/// Sub-agents in the conversation list, as the official app treats them: a child is not a row of its
-/// own while its parent is there to hold it; the parent row says how many it has and whether any is
-/// working or waiting. A child whose parent isn't loaded (archived, or past the listed pages) stays a
-/// normal row, so nothing becomes unreachable.
-///
-/// With `foldsWorkspaces`, conversations of one workspace also fold into one row, as the official
-/// sidebar lists a workspace once with its agents as tabs: the newest that isn't a held child leads
-/// (so a parent outranks its own children), the others fold under it. No workspace id, no folding.
+/// Relationships among the globally visible conversations, independent of the list's current scope.
 public struct SubAgentFamily: Sendable {
     /// What a holding row says about what it holds.
     public struct Rollup: Equatable, Sendable {
@@ -54,51 +30,52 @@ public struct SubAgentFamily: Sendable {
         /// The pill over a conversation: "子任务 13" or "同工作区 3".
         public var title: String { "\(isWorkspace ? "同工作区" : "子任务") \(count)" }
 
-        /// What a list row shows after its symbol: "13", "2 运行中" or "1 待处理".
+        /// The total and the most urgent state shown on a list row.
         public var compactText: String {
-            if needsInput > 0 { return "\(needsInput) 待处理" }
-            if running > 0 { return "\(running) 运行中" }
+            if needsInput > 0 { return "\(count) · \(needsInput) 待处理" }
+            if running > 0 { return "\(count) · \(running) 运行中" }
             return "\(count)"
         }
     }
 
-    /// Folded key → the key of the row holding it (its parent, or its workspace's lead), across hosts
-    /// (`AgentSummary.key`).
-    private var holders: [String: String] = [:]
-    /// Holder key → what it holds directly.
-    private var held: [String: [AgentSummary]] = [:]
-    /// Keys folded as workspace siblings rather than as children.
-    private var siblings: Set<String> = []
-    private var agents: [String: AgentSummary] = [:]
-
-    private struct Workspace: Hashable {
-        let key: String
-        let folder: AgentFolderKey?
+    private struct Activity: Sendable {
+        var updatedAt: Double
+        var rollup = Rollup()
     }
 
-    /// `agents` are every host's loaded, unarchived conversations.
-    public init(_ agents: some Collection<AgentSummary>, foldsWorkspaces: Bool = false, respectsFolders: Bool = false) {
+    private var parents: [String: String] = [:]
+    private var holders: [String: String] = [:]
+    private var held: [String: [AgentSummary]] = [:]
+    private var siblings: Set<String> = []
+    private var agents: [String: AgentSummary] = [:]
+    private var leads: [String: AgentSummary] = [:]
+    private var activity: [String: Activity] = [:]
+    private let serverIDs: [UUID: String]
+    private let hostsByServer: [String: [UUID]]
+
+    /// Archived members can be named in a search or archive list. Only live members hold rows.
+    public init(_ agents: some Collection<AgentSummary>, foldsWorkspaces: Bool = false, respectsFolders: Bool = false,
+                serverIDs: [UUID: String] = [:]) {
+        self.serverIDs = serverIDs
+        hostsByServer = Dictionary(grouping: serverIDs.keys.sorted { $0.uuidString < $1.uuidString }) { serverIDs[$0]! }
         for agent in agents where !agent.isArchived {
             self.agents[agent.key] = agent
         }
-        for agent in self.agents.values {
-            guard let parent = Self.parentKey(of: agent), parent != agent.key, let parentAgent = self.agents[parent],
-                  !respectsFolders || parentAgent.folderKey == agent.folderKey else { continue }
-            holders[agent.key] = parent
+        for agent in self.agents.values where agent.isSubAgent {
+            if let parent = explicitParent(of: agent) { parents[agent.key] = parent.key }
         }
+        removeCycles()
+        holders = parents
+
         if foldsWorkspaces {
-            let open = self.agents.values.filter { holders[$0.key] == nil }
-            var leads: [Workspace: AgentSummary] = [:]
-            for agent in open {
+            for agent in agents {
                 guard let pin = agent.pinKey else { continue }
-                let workspace = Workspace(key: pin, folder: respectsFolders ? agent.folderKey : nil)
-                if let lead = leads[workspace], !Self.outranks(agent, lead) { continue }
-                leads[workspace] = agent
+                if let lead = leads[pin], !Self.outranks(agent, lead) { continue }
+                leads[pin] = agent
             }
-            for agent in open {
-                guard let pin = agent.pinKey,
-                      let lead = leads[Workspace(key: pin, folder: respectsFolders ? agent.folderKey : nil)],
-                      lead.key != agent.key else { continue }
+            for agent in self.agents.values where !agent.isSubAgent {
+                guard let lead = workspaceLead(of: agent), !lead.isSubAgent,
+                      !respectsFolders || agent.folderKey == nil || agent.folderKey == lead.folderKey else { continue }
                 holders[agent.key] = lead.key
                 siblings.insert(agent.key)
             }
@@ -106,20 +83,65 @@ public struct SubAgentFamily: Sendable {
         for (member, holder) in holders {
             held[holder, default: []].append(self.agents[member]!)
         }
+        summarizeActivity()
     }
 
-    /// Newer first; the key settles a tie, so the lead doesn't flip between updates.
     private static func outranks(_ lhs: AgentSummary, _ rhs: AgentSummary) -> Bool {
-        lhs.updatedAt != rhs.updatedAt ? lhs.updatedAt > rhs.updatedAt : lhs.key < rhs.key
+        if lhs.isArchived != rhs.isArchived { return !lhs.isArchived }
+        if lhs.isSubAgent != rhs.isSubAgent { return !lhs.isSubAgent }
+        let left = lhs.createdAt > 0 ? lhs.createdAt : .infinity
+        let right = rhs.createdAt > 0 ? rhs.createdAt : .infinity
+        return left == right ? lhs.key < rhs.key : left < right
     }
 
-    public static func parentKey(of agent: AgentSummary) -> String? {
-        agent.parentAgentId.map { HostScope.key($0, on: agent.hostID) }
+    private func explicitParent(of agent: AgentSummary) -> AgentSummary? {
+        guard agent.isSubAgent, let id = agent.parentAgentId else { return nil }
+        if let server = agent.parentServerId, !server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           server != agent.hostID.flatMap({ serverIDs[$0] }) {
+            return hostsByServer[server]?.lazy.compactMap { agents[HostScope.key(id, on: $0)] }.first
+        }
+        return agents[HostScope.key(id, on: agent.hostID)]
+    }
+
+    private mutating func removeCycles() {
+        var checked = Set<String>()
+        for start in agents.keys where !checked.contains(start) {
+            var path = Set<String>()
+            var current = start
+            while !checked.contains(current), let parent = parents[current] {
+                if !path.insert(current).inserted {
+                    repeat {
+                        current = parents.removeValue(forKey: current)!
+                    } while parents[current] != nil
+                    break
+                }
+                current = parent
+            }
+            checked.formUnion(path)
+        }
     }
 
     /// The child's parent while it is loaded and unarchived.
     public func parent(of agent: AgentSummary) -> AgentSummary? {
-        Self.parentKey(of: agent).flatMap { agents[$0] }.flatMap { $0.key == agent.key ? nil : $0 }
+        if agents[agent.key] != nil { return parents[agent.key].flatMap { agents[$0] } }
+        return explicitParent(of: agent).flatMap { $0.key == agent.key ? nil : $0 }
+    }
+
+    private func workspaceLead(of agent: AgentSummary) -> AgentSummary? {
+        agent.pinKey.flatMap { leads[$0] }.flatMap { $0.key == agent.key ? nil : $0 }
+    }
+
+    public func title(of agent: AgentSummary) -> String {
+        workspaceLead(of: agent) == nil ? agent.displayTitle : agent.ownTitle
+    }
+
+    package func memberHint(of agent: AgentSummary) -> String? {
+        if agent.isSubAgent {
+            return parent(of: agent).map { "↳ \(title(of: $0))" } ?? "子任务"
+        }
+        guard let lead = workspaceLead(of: agent) else { return nil }
+        if lead.isSubAgent || (agent.folderKey != nil && agent.folderKey != lead.folderKey) { return "同工作区" }
+        return "↳ \(title(of: lead))"
     }
 
     /// The row an agent folds under: its parent, or its workspace's lead. Nil for a row of its own.
@@ -127,35 +149,58 @@ public struct SubAgentFamily: Sendable {
         holders[agent.key].flatMap { agents[$0] }
     }
 
-    /// Everything folded under a row, its members' own children included (a parent folded under its
-    /// workspace's lead brings its children along).
-    private func members(of agent: AgentSummary) -> [AgentSummary] {
-        var seen: Set<String> = [agent.key]
+    enum Placement { case main, folded, external }
+
+    func placement(of agent: AgentSummary, isInScope: (AgentSummary) -> Bool) -> Placement {
+        let holder = holder(of: agent)
+        guard agent.isSubAgent else { return holder == nil ? .main : .folded }
+        guard let holder, isInScope(holder) else { return .external }
+        // An implicit member under an out-of-scope anchor has no row in this scope.
+        if siblings.contains(holder.key), let anchor = self.holder(of: holder), !isInScope(anchor) { return .external }
+        return .folded
+    }
+
+    /// What to list under a row, including descendants: running or waiting first, then the newest.
+    public func children(of agent: AgentSummary) -> [AgentSummary] {
         var result: [AgentSummary] = []
         var queue = held[agent.key] ?? []
         while let next = queue.popLast() {
-            guard seen.insert(next.key).inserted else { continue }
             result.append(next)
             queue += held[next.key] ?? []
         }
-        return result
-    }
-
-    /// What to list under a row: running or waiting first, then the newest.
-    public func children(of agent: AgentSummary) -> [AgentSummary] {
-        members(of: agent).sorted { lhs, rhs in
+        return result.sorted { lhs, rhs in
             let left = ListArrangement.isLive(lhs), right = ListArrangement.isLive(rhs)
-            return left != right ? left : lhs.updatedAt > rhs.updatedAt
+            if left != right { return left }
+            return lhs.updatedAt == rhs.updatedAt ? lhs.key < rhs.key : lhs.updatedAt > rhs.updatedAt
         }
     }
 
     public func rollup(of agent: AgentSummary) -> Rollup? {
-        let members = members(of: agent)
-        guard !members.isEmpty else { return nil }
-        return Rollup(count: members.count,
-                      running: members.filter { $0.bucket == .running || $0.isRunning }.count,
-                      needsInput: members.filter { $0.bucket == .needsInput }.count,
-                      isWorkspace: members.contains { siblings.contains($0.key) })
+        activity[agent.key]?.rollup
+    }
+
+    func updatedAt(of agent: AgentSummary) -> Double {
+        activity[agent.key]?.updatedAt ?? agent.updatedAt
+    }
+
+    private mutating func summarizeActivity() {
+        var pending = held.mapValues(\.count)
+        var ready = agents.keys.filter { pending[$0] == nil }
+        while let key = ready.popLast() {
+            guard let child = agents[key], let holder = holders[key], let parent = agents[holder] else { continue }
+            let nested = activity[key]
+            var combined = activity[holder] ?? Activity(updatedAt: parent.updatedAt)
+            combined.updatedAt = max(combined.updatedAt, nested?.updatedAt ?? child.updatedAt)
+            combined.rollup.count += 1 + (nested?.rollup.count ?? 0)
+            if child.bucket == .needsInput { combined.rollup.needsInput += 1 }
+            else if child.bucket == .running || child.isRunning { combined.rollup.running += 1 }
+            combined.rollup.running += nested?.rollup.running ?? 0
+            combined.rollup.needsInput += nested?.rollup.needsInput ?? 0
+            combined.rollup.isWorkspace = combined.rollup.isWorkspace || siblings.contains(key) || nested?.rollup.isWorkspace == true
+            activity[holder] = combined
+            pending[holder, default: 0] -= 1
+            if pending[holder] == 0 { ready.append(holder) }
+        }
     }
 }
 

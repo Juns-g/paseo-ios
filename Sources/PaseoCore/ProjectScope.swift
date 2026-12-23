@@ -3,6 +3,48 @@
 // (MIT, Copyright (c) 2026 Nick and contributors).
 import Foundation
 
+extension ProjectInfo {
+    package static func defaultSelection(in projects: [ProjectInfo], agents: some Collection<AgentSummary>,
+                                         on host: UUID, projectKey: String?) -> ProjectInfo? {
+        let active = agents.filter { !$0.isArchived && $0.hostID == host }
+        let newestFirst: (AgentSummary, AgentSummary) -> Bool = {
+            $0.updatedAt == $1.updatedAt ? $0.key < $1.key : $0.updatedAt > $1.updatedAt
+        }
+        func matching(_ choices: [ProjectInfo], key: String) -> ProjectInfo? {
+            guard choices.count > 1 else { return choices.first }
+            let paths = Set(choices.map { normalized($0.path) })
+            let latest = active.filter { $0.projectKey == key && paths.contains(normalized($0.cwd)) }
+                .min(by: newestFirst)
+            guard let latest else { return choices.first }
+            return choices.first { normalized($0.path) == normalized(latest.cwd) }
+        }
+        if let projectKey, let selected = matching(projects.filter { $0.key == projectKey }, key: projectKey) {
+            return selected
+        }
+        guard let latest = active.min(by: newestFirst) else { return projects.first }
+        let keyed = projects.filter { $0.key == latest.projectKey }
+        let choices = keyed.isEmpty ? projects.filter { $0.name == latest.projectName } : keyed
+        return matching(choices, key: latest.projectKey) ?? projects.first
+    }
+
+    package static func menuTitles(for projects: [ProjectInfo]) -> [String: String] {
+        let byName = Dictionary(grouping: projects, by: \.name)
+        return Dictionary(uniqueKeysWithValues: projects.map { project in
+            let peers = byName[project.name] ?? []
+            let abbreviated = PathDisplay.abbreviated(project.path)
+            let path = peers.filter { PathDisplay.abbreviated($0.path) == abbreviated }.count > 1
+                ? project.path : abbreviated
+            return (project.id, peers.count > 1 ? "\(project.name) · \(path)" : project.name)
+        })
+    }
+
+    private static func normalized(_ path: String) -> Substring {
+        var path = path[...]
+        while path.count > 1 && path.last == "/" { path.removeLast() }
+        return path
+    }
+}
+
 /// One project as the project switcher lists it: a host's `projectKey`, with what its conversations
 /// are doing. Its id is `AgentSummary.scopedProjectKey`, the same key project sections and the
 /// hidden-projects list use.
@@ -49,13 +91,17 @@ public enum ProjectScope {
     /// nothing in it is unread right now).
     public static func projects(_ agents: some Collection<AgentSummary>, pinnedAt: [String: Double],
                                 options: ListOptions) -> [ProjectSummary] {
+        projects(agents, pinnedAt: pinnedAt, options: options, family: ListArrangement.family(agents, options: options))
+    }
+
+    static func projects(_ agents: some Collection<AgentSummary>, pinnedAt: [String: Double],
+                         options: ListOptions, family: SubAgentFamily) -> [ProjectSummary] {
         var base = options
         base.filter = .all
         base.query = ""
         base.provider = nil
         base.project = nil
         let listed = agents.filter { ListArrangement.isListed($0, base) }
-        let family = SubAgentFamily(listed, foldsWorkspaces: true, respectsFolders: true)
         var order: [String] = []
         var byKey: [String: ProjectSummary] = [:]
         for agent in listed {
@@ -65,8 +111,10 @@ public enum ProjectScope {
                 return ProjectSummary(id: key, projectKey: agent.projectKey, name: agent.projectName, hostID: agent.hostID,
                                       count: 0, running: 0, needsInput: 0, unread: 0, latest: 0, isPinned: false)
             }()
-            // A row unless something in the same project holds it (the scoped list folds only within it).
-            if family.holder(of: agent).map({ $0.scopedProjectKey != key }) ?? true { project.count += 1 }
+            if family.placement(of: agent, isInScope: { $0.scopedProjectKey == key }) != .folded {
+                project.count += 1
+                project.latest = max(project.latest, family.updatedAt(of: agent))
+            }
             if agent.bucket == .running { project.running += 1 }
             if agent.bucket == .needsInput { project.needsInput += 1 }
             if agent.isUnread { project.unread += 1 }
