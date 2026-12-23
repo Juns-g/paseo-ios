@@ -221,6 +221,7 @@ private func conversation(_ id: String, project: String, workspace: String, at: 
     let childRef = AgentRef(hostID: beta.id, agentId: child.id)
     let parentKey = HostScope.key(parent.id, on: alpha.id)
     let childKey = HostScope.key(child.id, on: beta.id)
+    let implicitKey = HostScope.key(implicit.id, on: alpha.id)
     let orphanProject = HostScope.key(orphan.projectKey, on: beta.id)
     let cache = store.listCache
     func snapshot(_ options: ListOptions = .init(grouping: .none), project: String = "") -> ConversationListSnapshot {
@@ -266,7 +267,9 @@ private func conversation(_ id: String, project: String, workspace: String, at: 
     let onlyBeta = snapshot(.init(grouping: .status, provider: child.provider, host: beta.id), project: childProject)
     #expect(onlyBeta.sections.map(\.kind) == [.externalChildren] && external(onlyBeta) == [child.id])
     #expect(onlyBeta.rowDetails[childKey]?.memberHint == "↳ Workspace name")
-    #expect(snapshot(project: HostScope.key(implicit.projectKey, on: alpha.id)).sections.isEmpty)
+    let onlyImplicit = snapshot(project: HostScope.key(implicit.projectKey, on: alpha.id))
+    #expect(onlyImplicit.sections.map(\.kind) == [.externalChildren] && external(onlyImplicit) == [implicit.id])
+    #expect(onlyImplicit.rowDetails[implicitKey]?.memberHint == "↳ Workspace name")
     let onlyOrphan = snapshot(project: orphanProject)
     let collapsed = cache.plan(for: onlyOrphan, holding: nil, collapsed: [], collapsedFolders: [:], pinnedLimit: 5)
     #expect(collapsed.sections.first?.header == .row && collapsed.sections.first?.isCollapsed == true)
@@ -279,7 +282,6 @@ private func conversation(_ id: String, project: String, workspace: String, at: 
     #expect(search.rowDetails[childKey]?.title == child.id && search.rowDetails[childKey]?.hostBadge == "Beta")
     #expect(snapshot(.init(filter: .needsInput)).sections.flatMap(\.agents).map(\.ref) == [childRef])
     let collaborator = snapshot(.init(query: implicit.id))
-    let implicitKey = HostScope.key(implicit.id, on: alpha.id)
     #expect(collaborator.rowDetails[implicitKey]?.title == implicit.id)
     #expect(collaborator.rowDetails[implicitKey]?.memberHint == "↳ Workspace name")
 
