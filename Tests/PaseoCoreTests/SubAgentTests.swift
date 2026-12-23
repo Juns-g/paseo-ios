@@ -137,7 +137,9 @@ private func rows(_ sections: [ListSection]) -> [String] { sections.flatMap { $0
     #expect(pinned.map(\.kind) == [.pinned, .finished] && rows(pinned) == ["d1", "solo"])
     #expect(rows(ListArrangement.sections(agents, pinnedAt: [:], options: ListOptions(grouping: .none, query: "Shared name"))) == ["d1"])
     #expect(rows(ListArrangement.sections(agents, pinnedAt: [:], options: ListOptions(grouping: .none, filter: .needsInput))) == ["d2"])
-    #expect(rows(ListArrangement.sections(agents, pinnedAt: [:], options: ListOptions(grouping: .none, provider: "codex"))).isEmpty)
+    let byProvider = ListArrangement.sections(agents, pinnedAt: [:], options: ListOptions(grouping: .none, provider: "codex"))
+    #expect(byProvider.map(\.kind) == [.externalChildren] && rows(byProvider) == ["d3"])
+    #expect(family.memberHint(of: younger) == "↳ Shared name")
     let hidden = ListOptions(grouping: .none, hiddenAgents: [older.key])
     #expect(rows(ListArrangement.sections(agents, pinnedAt: [:], options: hidden)) == ["d3", "solo"])
 }

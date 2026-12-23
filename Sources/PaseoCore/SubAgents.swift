@@ -152,12 +152,9 @@ public struct SubAgentFamily: Sendable {
     enum Placement { case main, folded, external }
 
     func placement(of agent: AgentSummary, isInScope: (AgentSummary) -> Bool) -> Placement {
-        let holder = holder(of: agent)
-        guard agent.isSubAgent else { return holder == nil ? .main : .folded }
-        guard let holder, isInScope(holder) else { return .external }
-        // An implicit member under an out-of-scope anchor has no row in this scope.
-        if siblings.contains(holder.key), let anchor = self.holder(of: holder), !isInScope(anchor) { return .external }
-        return .folded
+        guard let holder = holder(of: agent) else { return agent.isSubAgent ? .external : .main }
+        // If a scope removes the holder, keep the member reachable without promoting it to a main row.
+        return isInScope(holder) ? .folded : .external
     }
 
     /// What to list under a row, including descendants: running or waiting first, then the newest.
