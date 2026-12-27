@@ -74,22 +74,55 @@ struct BottomPanel: View {
 
 /// A fold replaces the navigation hierarchy. The draft and in-flight send belong to the
 /// host and conversation, so the replacement cannot lose input or send it a second time.
-@MainActor @Observable final class ConversationDraft {
-    var text = ""
-    var sourceAttachments: [String] = []
-    var images: [ImageAttachment] = []
-    var isSending = false
-    var failure: String?
-    var identity = SendIdentity<SendInput>()
-    /// Reuse the original send decision when retrying with the same identity.
-    var sentDecision: SendBehavior.Decision?
-}
+typealias ConversationDraft = ComposerDraft<ImageAttachment>
 
-struct SendInput: Hashable, Sendable {
-    var text: String
-    var images: [UUID]
-    var sourceAttachments: [String]
-    var alternate: Bool
+/// The timer is local to the receipt; long sends do not re-layout the timeline every second.
+private struct SendReceipt: View {
+    let submission: ConversationDraft.Submission
+    var timeline: TimelineModel?
+    var failed = false
+    var onRestore: () -> Void = {}
+    var onRetry: () -> Void = {}
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                let echoed = timeline.map { submission.hasEcho(in: $0.buffer) } ?? false
+                if !echoed, !submission.text.isEmpty {
+                    Text(verbatim: String(submission.text.prefix(150))).lineLimit(1).font(.subheadline)
+                }
+                HStack(spacing: 6) {
+                    if failed {
+                        Label("未获确认", systemImage: "exclamationmark.circle").foregroundStyle(.orange)
+                    } else {
+                        TimelineView(.periodic(from: submission.started, by: 1)) { context in
+                            let elapsed = Int(context.date.timeIntervalSince(submission.started))
+                            Text(elapsed < 3 ? progress : "等待主机确认 · \(elapsed) 秒")
+                                .monospacedDigit().foregroundStyle(.secondary)
+                        }
+                    }
+                    let count = submission.attachments.count + submission.images.count
+                    if count > 0 { Label("\(count)", systemImage: "paperclip").foregroundStyle(.secondary) }
+                }
+                .font(.footnote)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if failed {
+                Button("合并草稿", action: onRestore)
+                Button("重试", action: onRetry)
+            }
+        }
+        .font(.footnote)
+        .buttonStyle(.glass)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .glassEffect(.regular, in: .rect(cornerRadius: 20))
+    }
+
+    private var progress: String {
+        if submission.decision == .serverQueue { return "正在加入队列…" }
+        return submission.images.isEmpty ? "正在发送…" : "正在发送图片…"
+    }
 }
 
 private struct Composer: View {
@@ -120,7 +153,13 @@ private struct Composer: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            if let sendHint {
+            if let submission = draft.pending {
+                SendReceipt(submission: submission, timeline: agent.ref.flatMap { store.timeline(for: $0) })
+            } else if let failed = draft.failed, let ref = agent.ref {
+                SendReceipt(submission: failed, failed: true, onRestore: { draft.restore(); focusRequest += 1 },
+                            onRetry: { if let retry = draft.retry() { submit(retry, to: ref) } })
+                    .disabled(draft.isSending)
+            } else if let sendHint {
                 Label(sendHint, systemImage: "checkmark")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -141,7 +180,7 @@ private struct Composer: View {
                 text: $draft.text,
                 placeholder: placeholder,
                 showsStop: agent.isRunning && trimmed.isEmpty && draft.images.isEmpty && draft.sourceAttachments.isEmpty,
-                canSend: !trimmed.isEmpty || !draft.images.isEmpty || !draft.sourceAttachments.isEmpty,
+                canSend: draft.failed == nil && (!trimmed.isEmpty || !draft.images.isEmpty || !draft.sourceAttachments.isEmpty),
                 isBusy: draft.isSending,
                 flagsPlus: (contextUsage ?? 0) > 0.85,
                 alternateTitle: behavior.alternateTitle(isRunning: agent.isRunning, hasPendingPermission: !agent.pendingPermissions.isEmpty),
@@ -171,7 +210,9 @@ private struct Composer: View {
         .onChange(of: pickedPhotos) { _, items in
             guard !items.isEmpty else { return }
             pickedPhotos = []
+            draft.isPerformingAction = true
             Task {
+                defer { draft.isPerformingAction = false }
                 let result = await ImageAttachments.load(items, held: draft.images)
                 draft.images += result.added
                 if let problem = result.problem { draft.failure = problem }
@@ -190,6 +231,7 @@ private struct Composer: View {
     }
 
     private var placeholder: String {
+        if draft.pending != nil { return "可继续输入下一条…" }
         if agent.isArchived { return "发消息（会取消归档）" }
         if agent.isRunning { return behavior.runningPlaceholder }
         return "发消息…"
@@ -206,25 +248,25 @@ private struct Composer: View {
             draft.failure = "不知道这个会话在哪台主机上"
             return
         }
-        let message = trimmed
-        let held = draft.images
-        let attachments = draft.sourceAttachments
-        let input = SendInput(text: message, images: held.map(\.id), sourceAttachments: attachments, alternate: alternate)
-        // A retry of the same send keeps its message id and the steer / interrupt / queue decided first.
-        let decision = draft.identity.existingKey(for: input) != nil
-            ? (draft.sentDecision ?? store.decide(ref, behavior: behavior, alternate: alternate))
-            : store.decide(ref, behavior: behavior, alternate: alternate)
-        let messageId = draft.identity.key(for: input)
-        draft.sentDecision = decision
-        perform(.light) {
-            let result = try await store.submit(message, to: ref, decision: decision,
-                                                images: held.map(\.outgoing), attachments: attachments, messageId: messageId)
-            draft.identity.reset()
-            draft.sentDecision = nil
-            if trimmed == message { draft.text = "" }
-            draft.images.removeAll { image in held.contains { $0.id == image.id } }
-            if draft.sourceAttachments == attachments { draft.sourceAttachments = [] }
-            showSendHint(result)
+        let decision = store.decide(ref, behavior: behavior, alternate: alternate)
+        guard let submission = draft.begin(alternate: alternate, decision: decision) else { return }
+        submit(submission, to: ref)
+    }
+
+    private func submit(_ submission: ConversationDraft.Submission, to ref: AgentRef) {
+        draft.failure = nil
+        sendHint = nil
+        Haptics.play(.light)
+        Task {
+            do {
+                let result = try await store.submit(submission.text, to: ref, decision: submission.decision,
+                    images: submission.images.map(\.outgoing), attachments: submission.attachments, messageId: submission.id)
+                draft.succeed()
+                showSendHint(result)
+            } catch {
+                draft.fail()
+                draft.failure = failureText(error)
+            }
         }
     }
 
@@ -240,7 +282,7 @@ private struct Composer: View {
 
     private func showSendHint(_ result: AppStore.SubmitResult) {
         switch result {
-        case .sent: return
+        case .sent: sendHint = "已发送"
         case .accepted: sendHint = "主机已接受消息"
         case .queued: sendHint = "已加入队列"
         }
@@ -260,11 +302,12 @@ private struct Composer: View {
     }
 
     private func perform(_ haptic: Haptics.Kind, _ action: @escaping () async throws -> Void) {
-        draft.isSending = true
+        guard !draft.isSending else { return }
+        draft.isPerformingAction = true
         draft.failure = nil
         Haptics.play(haptic)
         Task {
-            defer { draft.isSending = false }
+            defer { draft.isPerformingAction = false }
             do { try await action() } catch { draft.failure = failureText(error) }
         }
     }
@@ -284,7 +327,7 @@ private struct Composer: View {
         } label: {
             Label("照片", systemImage: "photo")
         }
-        .disabled(draft.images.count >= ImageAttachments.maxCount)
+        .disabled(draft.pending != nil || draft.failed != nil || draft.images.count >= ImageAttachments.maxCount)
         if !hasSettings {
             Button {} label: { Text(providers.isEmpty ? "正在加载…" : "没有可调整的设置") }
                 .disabled(true)

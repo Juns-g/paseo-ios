@@ -79,7 +79,7 @@ struct PaseoApp: App {
         let ref = AgentRef(hostID: last.hostID, agentId: last.place.agentId)
         Task {
             for _ in 0..<12 {
-                guard router.path.isEmpty, !router.showsSettings, router.newConversation == nil else { return }
+                guard router.path.isEmpty, router.sheet == nil else { return }
                 if let agent = store.agent(ref),
                    last.place.isOpenable(lookup: { _ in (true, agent.isArchived) }) {
                     router.open(ref)
@@ -111,9 +111,9 @@ struct PaseoApp: App {
         switch target {
         case "settings": router.showsSettings = true
         case "new": router.newConversation = .init()
-        case "files": router.tab = .files
-        case "terminal": router.tab = .terminal
-        case "more": router.tab = .more
+        case "files": router.sheet = .workspace(.files)
+        case "terminal": router.sheet = .workspace(.terminal)
+        case "more": router.sheet = .overview
         case let agent where agent.hasPrefix("agent:"):
             openFromLaunchArgument(String(agent.dropFirst(6)))
         default: break
@@ -158,24 +158,24 @@ struct RootView: View {
         if store.hosts.isEmpty {
             NavigationStack { ConnectView(isOnboarding: true) }
         } else {
-            // Four tabs, as MoRemote's shell: conversations, files, terminals, and the host overview with
-            // settings. The system's TabView: a bottom tab bar on iPhone; on iPad it adapts to a tab bar
-            // or a sidebar (`sidebarAdaptable`).
-            TabView(selection: $router.tab) {
-                Tab("对话", systemImage: "bubble.left.and.bubble.right", value: Router.Tab.chats) { ChatsRoot() }
-                Tab("文件", systemImage: "folder", value: Router.Tab.files) { ToolsTab(kind: .files) }
-                Tab("终端", systemImage: "apple.terminal", value: Router.Tab.terminal) { ToolsTab(kind: .terminal) }
-                Tab("更多", systemImage: "square.grid.2x2", value: Router.Tab.more) { MoreTab() }
-            }
-            .tabViewStyle(.sidebarAdaptable)
-            .sheet(isPresented: $router.showsSettings) {
-                NavigationStack { SettingsView() }
-                    .presentationSizing(.form)
-            }
-            .sheet(item: $router.newConversation) { request in
-                NavigationStack { NewConversationView(request: request) }
-                    .presentationSizing(.page)
-            }
+            // Present tools over the chat so its navigation stack and draft stay mounted.
+            ChatsRoot()
+                .sheet(item: $router.sheet) { sheet in
+                    switch sheet {
+                    case .settings:
+                        NavigationStack { SettingsView() }
+                            .presentationSizing(.form)
+                    case .newConversation(let request):
+                        NavigationStack { NewConversationView(request: request) }
+                            .presentationSizing(.page)
+                    case .workspace(let tool):
+                        WorkspaceToolView(kind: tool)
+                            .presentationSizing(.page)
+                    case .overview:
+                        HostOverviewView()
+                            .presentationSizing(.form)
+                    }
+                }
         }
     }
 }

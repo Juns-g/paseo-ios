@@ -1,13 +1,37 @@
 import PaseoCore
 import SwiftUI
 
-// The top-level tabs besides 对话: 文件, 终端 and 更多. Each shows one host (switchable under the
-// title); 文件 and 终端 also work in one of that host's workspaces (its conversations' directories).
-// The structure (tabs, a host switcher under each title) follows MoRemote's shell; the views are the
-// system's own (TabView, the navigation title with its subtitle and title menu).
+/// Low-frequency tools live in the conversation list’s existing menu.
+struct WorkspaceToolsMenu: View {
+    let hostID: UUID?
+    @Environment(AppStore.self) private var store
+    @Environment(Router.self) private var router
 
-/// Which host the tool tabs show: the one picked there if it is still enabled, else the default host,
-/// else the first enabled one.
+    var body: some View {
+        Button("主机概况", systemImage: "desktopcomputer") {
+            if let hostID { router.toolsHostID = hostID }
+            router.sheet = .overview
+        }
+        Menu("文件和终端", systemImage: "wrench.and.screwdriver") {
+            Button("文件", systemImage: "folder") { open(.files) }
+            Button("终端", systemImage: "apple.terminal") { open(.terminal) }
+        }
+    }
+
+    private func open(_ tool: Router.WorkspaceTool) {
+        // Resolve only on tap. Rendering a menu must not sort the host’s full directory.
+        if let hostID, let key = router.scope?.projectKey, router.scope?.hostID == hostID,
+           let session = store.sessions[hostID],
+           let place = WorkspacePlace.recent(session.agents.values.filter { $0.projectKey == key },
+                                             hostID: hostID, limit: 1).first {
+            router.openTool(tool, at: place)
+        } else {
+            router.openTool(tool, on: hostID)
+        }
+    }
+}
+
+/// The chosen host, then the default or first enabled host.
 @MainActor
 func toolsSession(_ store: AppStore, _ router: Router) -> HostSession? {
     if let id = router.toolsHostID, let session = store.sessions[id], store.enabledSessions.contains(where: { $0 === session }) {
@@ -18,9 +42,8 @@ func toolsSession(_ store: AppStore, _ router: Router) -> HostSession? {
 
 // MARK: - 文件 / 终端
 
-struct ToolsTab: View {
-    enum Kind { case files, terminal }
-    let kind: Kind
+struct WorkspaceToolView: View {
+    let kind: Router.WorkspaceTool
     @Environment(AppStore.self) private var store
     @Environment(Router.self) private var router
 
@@ -71,6 +94,7 @@ struct ToolsTab: View {
                 }
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
+                .toolbar { CloseToolButton() }
             }
         }
     }
@@ -84,8 +108,18 @@ struct ToolsTab: View {
     }
 }
 
+private struct CloseToolButton: ToolbarContent {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .cancellationAction) {
+            Button(role: .close) { dismiss() }
+        }
+    }
+}
+
 extension View {
-    /// The tool tabs' title bar, one line: `title` (the workspace's folder, or 概况) with the host's
+    /// A tool’s title bar, one line: `title` (the workspace's folder, or 概况) with the host's
     /// name as its subtitle, and the system title menu (⌄) holding the workspace and host switchers.
     /// Nothing in it follows the connection, conversation updates or loads, so it never moves.
     func toolsChrome(title: String, place: WorkspacePlace?) -> some View {
@@ -105,6 +139,7 @@ private struct ToolsChrome: ViewModifier {
             .navigationTitle(title)
             .navigationSubtitle(session?.host.name ?? "没有主机")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar { CloseToolButton() }
             .toolbarTitleMenu {
                 if let place { WorkspaceMenu(current: place) }
                 HostMenu(currentID: session?.id)
@@ -137,7 +172,7 @@ enum HostStatus: Equatable {
 
 func statusColor(_ connection: AppStore.Connection?) -> Color { HostStatus(connection).color }
 
-/// The title menu's hosts: the tool tabs' host (shown with a single host too), and 管理主机….
+/// The title menu's hosts: the tool's host (shown with a single host too), and 管理主机….
 private struct HostMenu: View {
     let currentID: UUID?
     @Environment(AppStore.self) private var store
@@ -220,9 +255,9 @@ private struct WorkspaceChoices: View, @MainActor Equatable {
     }
 }
 
-// MARK: - 更多
+// MARK: - 主机概况
 
-struct MoreTab: View {
+struct HostOverviewView: View {
     @Environment(AppStore.self) private var store
     @Environment(Router.self) private var router
 

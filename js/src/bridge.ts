@@ -516,7 +516,7 @@ async function attempt({ slot, ...options }: ClientOptions & { slot: string }) {
       next.connect(),
       aborted,
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(next.lastError ?? "连接超时")), CONNECT_TIMEOUT_MS) as any;
+        timer = setTimeout(() => reject(new Error("[timeout] " + (next.lastError ?? "连接超时"))), CONNECT_TIMEOUT_MS) as any;
       }),
     ]);
   } catch (error) {
@@ -552,9 +552,12 @@ function dropAttempts() {
  * Makes a connected attempt the active client (switching routes, or the first connect); every
  * other attempt is dropped. Swift then lists agents and reopens timelines on it.
  */
-async function adopt({ slot }: { slot: string }) {
+async function adopt({ slot, fallback }: { slot: string; fallback?: boolean }) {
   const chosen = candidates.get(slot);
-  if (!chosen) throw new Error("线路已断开");
+  if (!chosen?.client.isConnected || (fallback && client?.isConnected)) {
+    dropAttempt({ slot });
+    throw new Error(fallback && client?.isConnected ? "原线路已恢复" : "[timeout] 线路已断开");
+  }
   candidates.delete(slot);
   dropAttempts();
   await disconnect();
@@ -570,7 +573,7 @@ async function adopt({ slot }: { slot: string }) {
       directoryRun = new DirectoryRun(connectionGeneration);
     }
     if (state.status === "connected") emit({ type: "serverInfo", info: describe(next, chosen.transport, null) });
-    emit({ type: "connection", status: state.status, error: next.lastError ?? null });
+    emit({ type: "connection", status: state.status, retrying: !!state.nextRetryAt, error: next.lastError ?? null });
   });
   return describe(next, chosen.transport, null);
 }
@@ -903,8 +906,9 @@ async function pinnedAgents({ workspaceIds }: { workspaceIds: string[] }) {
 }
 
 /** Archived agents are outside the live directory; fetched on demand. */
-async function listArchived() {
+async function listArchived({ preview = false } = {}) {
   const c = requireClient();
+  const generation = connectionGeneration;
   const agents: any[] = [];
   let cursor: string | undefined;
   // Live and archived agents page together, so this walks further than the live list.
@@ -914,8 +918,11 @@ async function listArchived() {
       sort: [{ key: "updated_at", direction: "desc" }],
       page: { limit: DIRECTORY_PAGE, ...(cursor ? { cursor } : {}) },
     } as any);
+    if (c !== client || generation !== connectionGeneration) throw new Error("线路已切换");
     for (const e of page.entries) if (e.agent.archivedAt && !e.agent.internal) agents.push(summarize(e));
     if (!page.pageInfo?.hasMore || !page.pageInfo.nextCursor) return { agents };
+    // Offer a single early page pair while long archives continue loading over the relay.
+    if (preview && n === 1 && agents.length) emit({ type: "archivePreview", upserts: agents });
     cursor = page.pageInfo.nextCursor;
   }
   native.log("warn", `archived list capped at ${ARCHIVED_MAX_PAGES} pages`);

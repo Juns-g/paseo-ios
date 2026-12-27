@@ -181,3 +181,38 @@ enum AgentFolderAccess {
         supported && writable && connected
     }
 }
+
+/// Built only while browsing folders. Include pinned and folded sessions regardless of how
+/// the conversation list is grouped, but never surface a locally hidden conversation.
+package struct AgentFolderIndex {
+    package let conversations: [AgentSummary]
+    package let groups: [AgentFolderGroup]
+    package let members: [AgentFolderKey: [AgentSummary]]
+
+    package init(agents: [AgentSummary], host: UUID?, hidden: (agents: Set<String>, projects: Set<String>)) {
+        var seen = Set<String>()
+        let visible = agents.filter { agent in
+            agent.folderProject != nil && (host == nil || agent.hostID == host) &&
+                !hidden.agents.contains(agent.key) && !hidden.projects.contains(agent.scopedProjectKey) &&
+                seen.insert(agent.key).inserted
+        }.sorted { $0.updatedAt == $1.updatedAt ? $0.key < $1.key : $0.updatedAt > $1.updatedAt }
+        conversations = visible
+        groups = AgentFolderGroup.resolve(visible).values.sorted {
+            let order = $0.folder.name.localizedStandardCompare($1.folder.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
+        var byFolder: [AgentFolderKey: [AgentSummary]] = [:]
+        for agent in visible {
+            if let key = agent.folderKey { byFolder[key, default: []].append(agent) }
+        }
+        members = byFolder
+    }
+
+    package func candidates(for group: AgentFolderGroup?) -> [AgentSummary] {
+        conversations.filter { agent in
+            guard !agent.isArchived, agent.folderKey == nil else { return false }
+            guard let group else { return true }
+            return agent.hostID == group.key.hostID && agent.folderProject == group.key.project
+        }
+    }
+}

@@ -40,6 +40,7 @@ struct ComposerBar<PlusMenu: View>: View {
                     }
             }
             .accessibilityLabel("更多")
+            .disabled(isBusy)
 
             TextField(placeholder, text: $text, axis: .vertical)
                 .lineLimit(1...6)
@@ -55,7 +56,13 @@ struct ComposerBar<PlusMenu: View>: View {
     }
 
     @ViewBuilder private var trailingButton: some View {
-        if showsStop {
+        if isBusy {
+            ProgressView()
+                .tint(.white)
+                .frame(width: Self.buttonSize, height: Self.buttonSize)
+                .background(Color.accentColor, in: .circle)
+                .accessibilityLabel("正在处理")
+        } else if showsStop {
             Button(action: onStop) {
                 ComposerCircle(systemImage: "stop.fill", style: .inverted, iconSize: 13)
             }

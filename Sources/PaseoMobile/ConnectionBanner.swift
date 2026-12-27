@@ -16,7 +16,7 @@ struct ConnectionBanner: View {
         if !away.isEmpty {
             let names = away.map(\.host.name).joined(separator: "、")
             let named = hostID == nil && store.enabledSessions.count > 1
-            let connecting = away.allSatisfy { $0.connection == .connecting || $0.connection == .idle }
+            let connecting = away.allSatisfy { $0.isRetrying || $0.connection == .connecting || $0.connection == .idle }
             Button {
                 for session in away { session.reconnectIfNeeded() }
             } label: {
@@ -45,6 +45,7 @@ struct ConnectionBanner: View {
 
     private func text(names: String?, connecting: Bool, sessions: [HostSession]) -> String {
         let who = names.map { "\($0) " } ?? ""
+        if connecting, sessions.contains(where: { $0.isRetrying }) { return "\(who)正在自动重连…" }
         if connecting { return "正在连接 \(who.isEmpty ? "主机" : who)…" }
         if names == nil, case .disconnected(let error?) = sessions.first?.connection {
             return "未连接：\(error)"

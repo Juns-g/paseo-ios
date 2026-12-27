@@ -182,8 +182,6 @@ struct TerminalScreen: View {
         .overlay(alignment: .top) { if let connection { banner(connection.state) } }
         .navigationTitle(title ?? terminal.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
-        // The whole screen for the terminal and keyboard; back returns to the tab.
-        .toolbar(.hidden, for: .tabBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {

@@ -36,8 +36,14 @@ public final class PaseoBridge: @unchecked Sendable {
             guard let continuation = self?.pending.removeValue(forKey: id) else { return }
             if let error {
                 let prefix = "[auth] "
-                continuation.resume(throwing: error.hasPrefix(prefix)
-                    ? BridgeError.authentication(String(error.dropFirst(prefix.count))) : BridgeError.remote(error))
+                let timeout = "[timeout] "
+                if error.hasPrefix(prefix) {
+                    continuation.resume(throwing: BridgeError.authentication(String(error.dropFirst(prefix.count))))
+                } else if error.hasPrefix(timeout) {
+                    continuation.resume(throwing: BridgeError.connectionTimeout(String(error.dropFirst(timeout.count))))
+                } else {
+                    continuation.resume(throwing: BridgeError.remote(error))
+                }
             } else {
                 continuation.resume(returning: Data(json.utf8))
             }
@@ -99,8 +105,9 @@ public final class PaseoBridge: @unchecked Sendable {
     }
 
     /// Makes a connected attempt the active connection and drops every other attempt.
-    public func adopt(slot: String) async throws -> ServerInfo {
-        try await request("adopt", ["slot": slot])
+    public func adopt(slot: String, fallback: Bool = false) async throws -> ServerInfo {
+        struct Adoption: Encodable { let slot: String; let fallback: Bool }
+        return try await request("adopt", Adoption(slot: slot, fallback: fallback))
     }
 
     public func dropAttempt(slot: String) async {
@@ -167,8 +174,8 @@ public final class PaseoBridge: @unchecked Sendable {
         return reply.agents
     }
 
-    public func listArchived() async throws -> [AgentSummary] {
-        let reply: AgentsReply = try await request("listArchived", [String: String]())
+    public func listArchived(preview: Bool = false) async throws -> [AgentSummary] {
+        let reply: AgentsReply = try await request("listArchived", ["preview": preview])
         return reply.agents
     }
 

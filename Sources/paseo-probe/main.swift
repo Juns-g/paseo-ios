@@ -87,7 +87,7 @@ let terminalChunks = LockedBox<[String]>([])
 let bridge = PaseoBridge(
     onEvent: { event in
         switch event {
-        case .connection(let status, _):
+        case .connection(let status, _, _):
             counter.add("connection.\(status)")
         case .agents(true, let upserts, _):
             agentList.value = upserts
@@ -116,7 +116,7 @@ let bridge = PaseoBridge(
             counter.add("pinBatches")
         case .timelineError:
             counter.add("timelineErrors")
-        case .serverInfo, .agentDetail, .providerChildren, .providerChildChanged, .serverQueue:
+        case .serverInfo, .agentDetail, .archivePreview, .providerChildren, .providerChildChanged, .serverQueue:
             break
         case .workspaceName:
             counter.add("workspaceNames")

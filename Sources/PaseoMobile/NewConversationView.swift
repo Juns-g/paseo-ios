@@ -60,7 +60,7 @@ struct NewConversationView: View {
                     if store.enabledHosts.count > 1 { hostMenu }
                 }
             case .loaded(let options):
-                form(options)
+                form(options).disabled(isCreating)
             }
         }
         .navigationTitle("新建对话")
@@ -271,7 +271,11 @@ struct NewConversationView: View {
 
     /// Connection and provider state, else a one-line summary of what the conversation will use.
     @ViewBuilder private var statusLine: some View {
-        if connection != .connected {
+        if isCreating {
+            Text("正在创建对话并发送…")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } else if connection != .connected {
             Label("未连接到\(hostName.map { "“\($0)”" } ?? " Paseo")，连接后才能新建对话", systemImage: "wifi.slash")
                 .font(.footnote)
                 .foregroundStyle(.orange)

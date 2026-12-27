@@ -10,6 +10,7 @@ struct TranscriptHost: UIViewRepresentable {
     /// This conversation's Markdown images.
     var images: TranscriptImageLoader? = nil
     let isRunning: Bool
+    var pendingSend: ConversationDraft.Submission? = nil
     var modelName: String?
     var waiting: TranscriptInput.Waiting?
     var latestTurnFailed = false
@@ -39,7 +40,7 @@ struct TranscriptHost: UIViewRepresentable {
         let openURL = openURL
         view.setAppearance(fontSize: fontSize, dark: colorScheme == .dark, accent: UIColor(Color.accentColor))
         view.setInsets(top: insets.top, bottom: insets.bottom, leading: insets.leading, trailing: insets.trailing)
-        view.sentAt = store.sentAt[ref]
+        view.sentAt = pendingSend?.hasEcho(in: model.buffer) == true ? .now : store.sentAt[ref]
         view.hasOlder = model.buffer.hasOlder && model.isLive
         #if DEBUG
         // Screenshots: `-PaseoScroll 0.4` (0 = top, 1 = end) once the live rows have arrived.

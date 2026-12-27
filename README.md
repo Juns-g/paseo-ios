@@ -45,23 +45,25 @@ conversation.
   Live Activity (lock screen and Dynamic Island) showing 运行中 / 等你处理 / 已完成 / 出错了. The app updates it
   while it runs, and the daemon pushes updates through the activity's own token when it doesn't. 设置 › 通知
   shows the permission and each host's registration.
-- **Routes and latency:** 设置 › 主机 and 更多 list each host's routes (局域网, Tailscale, 中继), each with
+- **Routes and latency:** 设置 › 主机 and 更多 › 主机概况 list each host's routes (局域网, Tailscale, 中继), each with
   its measured latency, and the live route is checked. 使用线路 is 自动 (race them all, LAN first) or one
   fixed route.
 - **Chat text:** bold that CommonMark leaves literal next to CJK punctuation (`**重要。**的`) is bold.
   `$…$` and `$$…$$` show their formula source in monospace (no math renderer). Code blocks and formula
   blocks have a copy button.
-- **Tabs:** 对话 (conversations), 文件 (files), 终端 (terminals) and 更多 (host overview and settings), with
-  the structure borrowed from MoRemote's shell. Each of the last three shows one host, switchable under its
-  title; files and terminals also pick one of that host's working directories (one per directory, the most recently active by default).
-  A conversation's ⋯ › 文件 / 终端 jumps to that tab in the conversation's directory. 更多 shows the
-  connection, conversation counts and, when the daemon has the `host-overview` plugin, CPU, memory, disk,
-  uptime, agent CLIs and versions.
-- **Terminals** (the 终端 tab): the workspace's daemon terminals, drawn by SwiftTerm. Attach
+- **Sending** shows the outgoing message and progress immediately. While waiting for the host to
+  confirm, you can start drafting the next message. Failed messages can be retried.
+- **Conversation folders** are under 更多 › 会话文件夹 and the project picker. Expand a folder to open
+  a conversation or add a member. Enable 显示已归档会话 to include archived conversations.
+- **Workspace tools** open from the conversation list under 更多 › 文件和终端. Pick a host and working
+  directory there, or open 文件 or 终端 directly from a conversation’s ⋯ menu for its directory.
+  更多 › 主机概况 shows the connection and conversation counts. With the host-overview plugin it also
+  shows CPU, memory, disk, uptime, agent CLIs and versions.
+- **Terminals** (终端) show the workspace's daemon terminals, drawn by SwiftTerm. Attach
   to a running one (its screen is restored), start a new one, end one (with a confirmation). An accessory row
   has Esc, Tab, Ctrl, arrows and `| ~ / -`; a hardware keyboard works on iPad. After a reconnect or a route
   switch the terminal is restored. Leaving the screen leaves it running on the host.
-- **Files** (the 文件 tab): browse the workspace's directory, read only. Folders load as they open, with a
+- **Files** (文件) let you browse the workspace's directory, read only. Folders load as they open, with a
   breadcrumb, folders first, sizes and dates. Text and code preview inline (monospaced, the first 1 MB),
   images inline, anything else through Quick Look or the share sheet.
 

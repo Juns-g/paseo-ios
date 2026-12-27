@@ -136,7 +136,7 @@ enum Haptics {
 /// Navigation and app-level sheets, so any screen (and DEBUG launch arguments) can drive them.
 @Observable @MainActor
 final class Router {
-    struct NewConversation: Identifiable {
+    struct NewConversation: Identifiable, Hashable {
         let id = UUID()
         /// Preselects this host and project (an `AgentSummary.projectKey` on that host).
         var hostID: UUID?
@@ -147,8 +147,10 @@ final class Router {
     /// pushes it; the iPad split view shows its last entry as the detail, so a resize keeps it open.
     var path: [AgentRef] = [] {
         didSet {
-            // Retain only the current navigation path, never a disk copy of photos or draft text.
-            drafts = drafts.filter { path.contains($0.key) }
+            // Keep unfinished sends available when switching threads. Drafts stay in memory.
+            drafts = drafts.filter { ref, draft in
+                path.contains(ref) || draft.isSending || draft.failure != nil || draft.failed != nil
+            }
         }
     }
     @ObservationIgnored private var drafts: [AgentRef: ConversationDraft] = [:]
@@ -169,8 +171,23 @@ final class Router {
         owners[ref] = nil
         store.close(ref)
     }
-    var showsSettings = false
-    var newConversation: NewConversation?
+    /// A single presenter lets “管理主机” and “新建对话” replace an open tool.
+    enum Sheet: Identifiable, Hashable {
+        case settings, newConversation(NewConversation), workspace(WorkspaceTool), overview
+        var id: Self { self }
+    }
+    var sheet: Sheet?
+    var showsSettings: Bool {
+        get { sheet == .settings }
+        set {
+            if newValue { sheet = .settings }
+            else if sheet == .settings { sheet = nil }
+        }
+    }
+    var newConversation: NewConversation? {
+        get { if case .newConversation(let request) = sheet { request } else { nil } }
+        set { sheet = newValue.map(Sheet.newConversation) }
+    }
     /// The iPad sidebar's visibility (it can be hidden with the sidebar button).
     var columnVisibility = NavigationSplitViewVisibility.automatic
     /// ⌘F: bumped to focus the list's search field.
@@ -180,20 +197,30 @@ final class Router {
     /// ⌘⌥← / ⌘⌥→: the list steps to the previous or next project (-1 or +1) and clears it.
     var projectStep: Int?
 
-    /// The app's top-level tabs.
-    enum Tab: Hashable { case chats, files, terminal, more }
-    var tab = Tab.chats
-    /// The host the files, terminal and overview tabs show; nil (or a host no longer enabled) means
-    /// the default host.
+    enum WorkspaceTool: Hashable { case files, terminal }
     var toolsHostID: UUID?
-    /// The workspace the files and terminal tabs work in; nil means that host's most recent one.
     var toolsPlace: WorkspacePlace?
 
-    /// A conversation's 文件 / 终端 shortcut: that tab, on the conversation's host and directory.
-    func openTool(_ tab: Tab, at place: WorkspacePlace) {
+    /// A conversation always hands the tool its own host and directory.
+    func openTool(_ tool: WorkspaceTool, at place: WorkspacePlace) {
         toolsHostID = place.hostID
         toolsPlace = place
-        self.tab = tab
+        sheet = .workspace(tool)
+    }
+
+    func openTool(_ tool: WorkspaceTool, on hostID: UUID?) {
+        if let hostID, hostID != toolsHostID {
+            toolsHostID = hostID
+            toolsPlace = nil
+        }
+        sheet = .workspace(tool)
+    }
+
+    private func dismissTools() {
+        switch sheet {
+        case .workspace, .overview: sheet = nil
+        default: break
+        }
     }
 
     /// A new conversation in the list's project scope, else anywhere.
@@ -202,8 +229,8 @@ final class Router {
     }
 
     func open(_ ref: AgentRef) {
+        dismissTools()
         path = [ref]
-        tab = .chats
     }
 
     /// A sub-agent from its parent's conversation: on the phone it goes on top (back returns to the
@@ -229,6 +256,7 @@ final class Router {
 
     func focusSearch() {
         // Brings the sidebar out if it's hidden (or an overlay in portrait); see `SplitRoot`.
+        dismissTools()
         columnVisibility = .all
         searchRequests += 1
     }

@@ -153,8 +153,7 @@ final class PushCenter: NSObject {
         if let agentId = target.agentId {
             router.open(AgentRef(hostID: hostID, agentId: agentId))
         } else if target.terminalId != nil {
-            router.toolsHostID = hostID
-            router.tab = .terminal
+            router.openTool(.terminal, on: hostID)
         }
     }
 }

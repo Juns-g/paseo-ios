@@ -30,6 +30,7 @@ struct ConversationListView: View {
     /// drawer switches the screen to one project. Restored at launch while that project is listed.
     @AppStorage(Pref.listProject) private var projectScopeID = ""
     @State private var showsProjects = false
+    @State private var showsFolders = false
     @State private var searchPresented = false
     @FocusState private var searchFocused: Bool
     var body: some View {
@@ -89,10 +90,20 @@ struct ConversationListView: View {
         .sheet(isPresented: $showsProjects) {
             NavigationStack {
                 ProjectDrawer(projects: snapshot.projects, total: snapshot.projectTotal, scope: snapshot.scope,
-                              hostNames: snapshot.hostNames) { pickScope($0, current: snapshot.scope) }
+                              hostNames: snapshot.hostNames, hostFilter: snapshot.hostFilter) { pickScope($0, current: snapshot.scope) }
             }
             .presentationDetents([.medium, .large])
             .presentationSizing(.form)
+        }
+        .sheet(isPresented: $showsFolders) {
+            NavigationStack {
+                AgentFolderBrowser(host: snapshot.hostFilter) { showsFolders = false }
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(role: .close) { showsFolders = false }
+                        }
+                    }
+            }
         }
         // ⌘N starts in the scope too.
         .onChange(of: snapshot.scopedProject?.id, initial: true) {
@@ -227,6 +238,10 @@ struct ConversationListView: View {
             } else {
                 Button("归档", systemImage: "archivebox.fill", role: .destructive) { actions.archive(agent) }
                     .tint(.purple)
+            }
+            if !agent.isArchived, store.canEditFolder(of: agent) {
+                Button("文件夹", systemImage: "folder") { actions.folderPrompt = .move(agent) }
+                    .tint(.indigo)
             }
             Button("更多", systemImage: "ellipsis.circle.fill") { moreFor = agent }
                 .tint(.gray)
@@ -415,6 +430,7 @@ struct ConversationListView: View {
                     .pickerStyle(.inline)
                 }
                 Section {
+                    Button("会话文件夹", systemImage: "folder") { showsFolders = true }
                     Picker("分组", systemImage: "square.grid.2x2", selection: $grouping) {
                         ForEach(ListOptions.Grouping.allCases) { Text($0.title).tag($0) }
                     }
@@ -426,6 +442,7 @@ struct ConversationListView: View {
                     Toggle("紧凑列表", systemImage: "list.bullet", isOn: $compact)
                 }
                 Section {
+                    WorkspaceToolsMenu(hostID: snapshot.scopedProject?.hostID ?? snapshot.hostFilter)
                     Button("设置", systemImage: "gearshape") { router.showsSettings = true }
                 }
             } label: {
@@ -461,7 +478,7 @@ struct ConversationListView: View {
                         }
                     }
             }
-            .accessibilityLabel("项目")
+            .accessibilityLabel("项目和文件夹")
         }
     }
 }

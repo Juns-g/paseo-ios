@@ -171,6 +171,7 @@ struct ProjectDrawer: View {
     let scope: String?
     /// Host names when several are shown, so a project says which host it is on.
     let hostNames: [UUID: String]
+    let hostFilter: UUID?
     let select: (String?) -> Void
     @Environment(Router.self) private var router
     @Environment(AppStore.self) private var store
@@ -197,6 +198,11 @@ struct ProjectDrawer: View {
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
                             }
+                        }
+                        NavigationLink {
+                            AgentFolderBrowser(host: hostFilter) { dismiss() }
+                        } label: {
+                            Label("会话文件夹", systemImage: "folder.fill")
                         }
                     }
                 }

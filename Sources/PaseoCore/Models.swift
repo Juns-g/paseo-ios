@@ -536,9 +536,10 @@ public struct OlderPage: Codable, Sendable {
 
 /// Coalesced pushes from the JS facade.
 public enum BridgeEvent: Decodable, Sendable {
-    case connection(status: String, error: String?)
+    case connection(status: String, error: String?, retrying: Bool = false)
     case serverInfo(ServerInfo)
     case agentDetail(AgentSummary)
+    case archivePreview([AgentSummary])
     case agents(reset: Bool, upserts: [AgentSummary], removals: [String])
     case timeline(agentId: String, epoch: String, reset: Bool, rows: [TimelineRow], hasOlder: Bool?)
     case providerChildren(parentId: String, list: ProviderChildren)
@@ -551,7 +552,7 @@ public enum BridgeEvent: Decodable, Sendable {
     case workspaceName(workspaceId: String, name: String)
 
     private enum Key: String, CodingKey {
-        case type, status, error, reset, queue, info, agent, parentId, childId, children, loading, upserts, removals, agentId, epoch, rows, hasOlder, pins, workspaceId, name
+        case type, status, error, retrying, reset, queue, info, agent, parentId, childId, children, loading, upserts, removals, agentId, epoch, rows, hasOlder, pins, workspaceId, name
     }
 
     public init(from decoder: Decoder) throws {
@@ -559,11 +560,14 @@ public enum BridgeEvent: Decodable, Sendable {
         switch try c.decode(String.self, forKey: .type) {
         case "connection":
             self = .connection(status: try c.decode(String.self, forKey: .status),
-                               error: try c.decodeIfPresent(String.self, forKey: .error))
+                               error: try c.decodeIfPresent(String.self, forKey: .error),
+                               retrying: try c.decodeIfPresent(Bool.self, forKey: .retrying) ?? false)
         case "serverInfo":
             self = .serverInfo(try c.decode(ServerInfo.self, forKey: .info))
         case "agentDetail":
             self = .agentDetail(try c.decode(AgentSummary.self, forKey: .agent))
+        case "archivePreview":
+            self = .archivePreview(try c.decode([AgentSummary].self, forKey: .upserts))
         case "agents":
             self = .agents(reset: try c.decode(Bool.self, forKey: .reset),
                            upserts: try c.decode([AgentSummary].self, forKey: .upserts),
@@ -606,12 +610,13 @@ public enum BridgeError: LocalizedError, Sendable {
     case runtime(String)
     case remote(String)
     case authentication(String)
+    case connectionTimeout(String)
     /// A daemon write refused because the session is read-only (DEBUG automation); names the call.
     case readOnly(action: String)
 
     public var errorDescription: String? {
         switch self {
-        case .runtime(let message), .remote(let message), .authentication(let message): message
+        case .runtime(let message), .remote(let message), .authentication(let message), .connectionTimeout(let message): message
         case .readOnly: "只读模式：不会修改守护进程"
         }
     }

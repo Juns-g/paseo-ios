@@ -255,3 +255,165 @@ private enum AgentFolderTint {
         return Color(hueDegrees: hsl.hue, saturation: hsl.saturation, lightness: hsl.lightness)
     }
 }
+
+/// A dedicated view keeps folders reachable even if all their members are pinned,
+/// grouped under parents, or outside the current project/status filter.
+struct AgentFolderBrowser: View {
+    let host: UUID?
+    let close: () -> Void
+    @Environment(AppStore.self) private var store
+    @Environment(Router.self) private var router
+    @State private var includeArchived = false
+    @State private var loadingArchive = false
+
+    var body: some View {
+        let index = AgentFolderIndex(agents: store.allAgents + (includeArchived ? store.archivedAgents ?? [] : []),
+                                     host: host, hidden: store.hiddenKeys)
+        List {
+            Section {
+                addLink(index, to: nil)
+                Toggle("显示已归档会话", isOn: $includeArchived)
+                if loadingArchive { ProgressView("正在加载归档…") }
+            } footer: {
+                Text("文件夹按主机和项目区分。也可以左滑会话，选择「文件夹」来移动。")
+            }
+            if index.groups.isEmpty && !loadingArchive {
+                ContentUnavailableView("暂无会话文件夹", systemImage: "folder",
+                    description: Text("选择一个未分组的会话来创建文件夹。"))
+            }
+            ForEach(index.groups) { group in
+                let members = index.members[group.key] ?? []
+                Section {
+                    DisclosureGroup {
+                        ForEach(members, id: \.key) { agent in
+                            Button {
+                                if let ref = agent.ref { close(); router.open(ref) }
+                            } label: {
+                                Label(agent.displayTitle, systemImage: agent.isArchived ? "archivebox" : "bubble.left")
+                                    .lineLimit(2)
+                            }
+                            .foregroundStyle(.primary)
+                        }
+                        if store.canEditFolder(group.key) { addLink(index, to: group) }
+                    } label: {
+                        Label {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(group.folder.name).font(.headline)
+                                if let agent = members.first { Text(subtitle(agent)).font(.caption).foregroundStyle(.secondary) }
+                            }
+                        } icon: {
+                            Image(systemName: "folder.fill").foregroundStyle(AgentFolderTint.color(for: group.folder))
+                        }
+                        .badge(group.count)
+                    }
+                }
+            }
+        }
+        .navigationTitle("会话文件夹")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: includeArchived) {
+            guard includeArchived else { return }
+            loadingArchive = true
+            defer { loadingArchive = false }
+            if let host { await store.sessions[host]?.loadArchived() }
+            else { await store.loadArchived() }
+        }
+    }
+
+    private func subtitle(_ agent: AgentSummary) -> String {
+        [agent.hostID.flatMap { store.sessions[$0]?.host.name }, agent.projectName].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func addLink(_ index: AgentFolderIndex, to group: AgentFolderGroup?) -> some View {
+        NavigationLink {
+            FolderConversationPicker(group: group, index: index)
+        } label: {
+            Label(group == nil ? "新建文件夹" : "添加会话", systemImage: group == nil ? "folder.badge.plus" : "plus")
+        }
+    }
+}
+
+private struct FolderConversationPicker: View {
+    let group: AgentFolderGroup?
+    let index: AgentFolderIndex
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var name = ""
+    @State private var selection: AgentRef?
+    @State private var saving = false
+    @State private var failure: String?
+
+    var body: some View {
+        let candidates = index.candidates(for: group)
+        let selected = selection.flatMap { ref in candidates.first { $0.ref == ref } }
+        let validName = AgentFolder.validName(name)
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = candidates.filter {
+            needle.isEmpty || $0.displayTitle.localizedStandardContains(needle) || $0.projectName.localizedStandardContains(needle)
+        }
+        Form {
+            if group == nil {
+                Section { TextField("文件夹名称", text: $name) }
+            }
+            Section(group == nil ? "选择首个会话" : "选择同一项目的会话") {
+                TextField("搜索会话或项目", text: $query)
+                if matches.isEmpty {
+                    Text(needle.isEmpty ? "没有未分组的会话" : "没有匹配的会话").foregroundStyle(.secondary)
+                }
+                ForEach(matches, id: \.key) { agent in
+                    Button { selection = agent.ref } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(agent.displayTitle).lineLimit(2)
+                                Text([agent.hostID.flatMap { store.sessions[$0]?.host.name }, agent.projectName]
+                                    .compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if !store.canEditFolder(of: agent) {
+                                Image(systemName: "lock").accessibilityLabel("主机离线或只读")
+                            } else if selection == agent.ref {
+                                Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                            }
+                        }
+                    }
+                    .foregroundStyle(.primary)
+                    .disabled(!store.canEditFolder(of: agent))
+                }
+            }
+        }
+        .disabled(saving)
+        .navigationTitle(group?.folder.name ?? "新建文件夹")
+        .navigationBarBackButtonHidden(saving)
+        .interactiveDismissDisabled(saving)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                if saving {
+                    ProgressView().accessibilityLabel("正在保存")
+                } else {
+                    Button(group == nil ? "创建" : "添加") {
+                        guard let agent = selected, !saving else { return }
+                        if let group { save(agent, to: .existing(group.key)) }
+                        else if let validName { save(agent, to: .new(validName)) }
+                    }
+                    .disabled(selected.map { !store.canEditFolder(of: $0) } ?? true || (group == nil && validName == nil))
+                }
+            }
+        }
+        .alert("无法保存文件夹", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(failure ?? "") }
+    }
+
+    private func save(_ agent: AgentSummary, to destination: AgentFolderDestination) {
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                try await store.move(agent, to: destination)
+                Haptics.play(.success)
+                dismiss()
+            } catch { failure = error.localizedDescription }
+        }
+    }
+}

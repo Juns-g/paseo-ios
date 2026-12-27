@@ -114,6 +114,12 @@ public final class HostSession {
     @ObservationIgnored private var upgradeTask: Task<Void, Never>?
     /// Racing every route after the live one dropped.
     @ObservationIgnored private var failoverTask: Task<Void, Never>?
+    @ObservationIgnored private var retryTask: Task<Void, Never>?
+    @ObservationIgnored private var retryDelay = 1
+    @ObservationIgnored private var suspended = false
+    @ObservationIgnored private var directoryTask: Task<Void, Never>?
+    @ObservationIgnored private var directoryEpoch = 0
+    public private(set) var isRetrying = false
     /// Bumped by each connect, so an older race can't adopt over a newer one.
     @ObservationIgnored private var routeGeneration = 0
 
@@ -199,6 +205,7 @@ public final class HostSession {
 
     /// Let an adopted client recover in place, preserving its SDK subscriptions and queued calls.
     func resumeConnection() {
+        suspended = false
         guard !stopped, context.autoReconnect(), !connectInFlight else { return }
         guard activeRouteID != nil, let bridge = startedBridge else {
             reconnectIfNeeded()
@@ -226,12 +233,14 @@ public final class HostSession {
     /// runtime (a frozen attempt holds a socket open that never says hello; the daemon closes it with
     /// 4001 after 15 s). The next foreground reconnects.
     func suspendAttempts() {
+        suspended = true
+        cancelRetry()
+        cancelFailover()
         guard connectInFlight || upgradeTask != nil else { return }
         let connecting = connection != .connected
         connectTask?.cancel()
         upgradeTask?.cancel()
         upgradeTask = nil
-        failoverTask?.cancel()
         routeGeneration += 1
         connectInFlight = false
         replacingClient = false
@@ -268,16 +277,44 @@ public final class HostSession {
             reconnectIfNeeded()
             return
         }
-        do {
-            try await bridge.listAgents(hasVisibleAgents: hasVisibleAgents)
-            if archived != nil { await loadArchived() }
-            if !pinnedAt.isEmpty { await loadPinnedAgents(bridge) }
-            if server?.supportsFolders == true {
-                for agentId in openAgents { try? await bridge.getAgentDetail(agentId) }
-            }
-        } catch {
-            connection = .disconnected(error.localizedDescription)
+        let epoch = directoryEpoch
+        await loadDirectory(on: bridge)
+        guard epoch == directoryEpoch, connection == .connected else { return }
+        if archived != nil { await loadArchived() }
+        if !pinnedAt.isEmpty { await loadPinnedAgents(bridge) }
+        if server?.supportsFolders == true {
+            for agentId in openAgents { try? await bridge.getAgentDetail(agentId) }
         }
+    }
+
+    // Releasing a pending SDK subscription rejects its ready promise. Pull-to-refresh and
+    // initial attach must share a read, and a failed page cannot declare the socket dead.
+    private func loadDirectory(on bridge: PaseoBridge) async {
+        if let directoryTask { return await directoryTask.value }
+        let epoch = directoryEpoch
+        let task = Task {
+            defer { if directoryEpoch == epoch { directoryTask = nil } }
+            for attempt in 0..<3 {
+                guard !Task.isCancelled, epoch == directoryEpoch, connection == .connected else { return }
+                do {
+                    try await bridge.listAgents(hasVisibleAgents: hasVisibleAgents)
+                    return
+                } catch {
+                    guard !Task.isCancelled, epoch == directoryEpoch, connection == .connected else { return }
+                    record("warn", "会话列表加载失败：\(error.localizedDescription)")
+                    guard attempt < 2, context.autoReconnect(), !suspended else { return }
+                    try? await Task.sleep(for: .seconds(1 << attempt))
+                }
+            }
+        }
+        directoryTask = task
+        await task.value
+    }
+
+    private func invalidateDirectoryRead() {
+        directoryEpoch &+= 1
+        directoryTask?.cancel()
+        directoryTask = nil
     }
 
     public func measureLatency() async {
@@ -300,7 +337,9 @@ public final class HostSession {
         let dropping = connectInFlight || upgradeTask != nil
         connectTask?.cancel()
         upgradeTask?.cancel()
-        failoverTask?.cancel()
+        cancelRetry()
+        cancelFailover()
+        invalidateDirectoryRead()
         routeGeneration += 1
         let generation = routeGeneration
         connectInFlight = true
@@ -331,12 +370,14 @@ public final class HostSession {
                 // The route is already adopted. Slow directory/pin loads must not mask socket events.
                 connectInFlight = false
                 replacingClient = false
-                try await attach(route, info: info, bridge: bridge)
+                await attach(route, info: info, bridge: bridge)
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, generation == routeGeneration, !stopped else { return }
                 activeRouteID = nil
+                agentsAreLive = false
                 connection = .disconnected(error.localizedDescription)
                 record("error", "连接失败：\(error.localizedDescription)")
+                if case BridgeError.connectionTimeout = error { scheduleRetry() }
             }
         }
     }
@@ -349,16 +390,20 @@ public final class HostSession {
         let expected = host.serverId
         let reconnect = context.autoReconnect()
         let clientId = context.clientId
-        let appVersion = context.appVersion
-        // Per generation: a replaced race dropping its own slots must not hit the new race's sockets.
-        let slots = routes.map { "\(purpose):\(generation):\($0.route.id.uuidString)" }
+        // Include the build in daemon logs without adding a personal/device identifier.
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String
+        let appVersion = context.appVersion + (build.map { "+\($0)" } ?? "")
+        // A delayed cancellation must never drop a later attempt at the same route.
+        let raceID = UUID()
+        let slots = routes.map { "\(purpose):\(raceID):\($0.route.id)" }
         var race = RouteRace(count: routes.count)
         var infos: [Int: ServerInfo] = [:]
         var failures: [String] = []
+        var timedOut = false
         for entry in routes { routeStatus[entry.route.id] = .connecting }
 
         enum Event: Sendable {
-            case done(Int, ServerInfo?, String?)
+            case done(Int, ServerInfo?, BridgeError?)
             case window
         }
         let outcome: Result<(HostRoute, ServerInfo), Error>? = await withTaskGroup(of: Event.self) { group in
@@ -366,16 +411,27 @@ public final class HostSession {
                 let slot = slots[index]
                 let target = entry.target
                 group.addTask {
-                    do {
-                        return .done(index, try await bridge.attempt(slot: slot, target: target, clientId: clientId,
-                                                                     appVersion: appVersion, reconnect: reconnect, serverId: expected), nil)
-                    } catch {
-                        return .done(index, nil, error.localizedDescription)
+                    await withTaskCancellationHandler {
+                        do {
+                            try Task.checkCancellation()
+                            let info = try await bridge.attempt(slot: slot, target: target, clientId: clientId,
+                                                                appVersion: appVersion, reconnect: reconnect, serverId: expected)
+                            return .done(index, info, nil)
+                        } catch {
+                            return .done(index, nil, error as? BridgeError ?? .runtime(error.localizedDescription))
+                        }
+                    } onCancel: {
+                        Task { await bridge.dropAttempt(slot: slot) }
                     }
                 }
             }
             var timing = false
             while let event = await group.next() {
+                guard !Task.isCancelled, generation == routeGeneration, !stopped else {
+                    group.cancelAll()
+                    for slot in slots { await bridge.dropAttempt(slot: slot) }
+                    return nil
+                }
                 switch event {
                 case .window:
                     race.closeWindow()
@@ -386,7 +442,8 @@ public final class HostSession {
                         race.record(index, connected: true)
                         routeStatus[route.id] = .reachable(connectMs: info.connectMs)
                     } else {
-                        let reason = info == nil ? error ?? "无法连接" : "连到的不是这台主机的守护进程"
+                        if case .connectionTimeout = error { timedOut = true }
+                        let reason = info == nil ? error?.localizedDescription ?? "无法连接" : "连到的不是这台主机的守护进程"
                         race.record(index, connected: false)
                         routeStatus[route.id] = .unreachable(reason)
                         failures.append("\(route.title)：\(reason)")
@@ -406,13 +463,14 @@ public final class HostSession {
                 case .chosen(let index):
                     group.cancelAll()
                     // A newer connect started meanwhile: leave the adopting to it.
-                    guard generation == routeGeneration, !stopped else {
+                    guard generation == routeGeneration, !stopped, !Task.isCancelled,
+                          purpose != "fallback" || connection != .connected else {
                         for slot in slots { await bridge.dropAttempt(slot: slot) }
                         return nil
                     }
                     // Adopting drops the other attempts, so the group's remaining tasks end promptly.
                     do {
-                        _ = try await bridge.adopt(slot: slots[index])
+                        _ = try await bridge.adopt(slot: slots[index], fallback: purpose == "fallback")
                         // From here on, events come from the adopted client.
                         if purpose == "connect" { replacingClient = false }
                         return .success((routes[index].route, infos[index]!))
@@ -422,7 +480,8 @@ public final class HostSession {
                 case .allFailed:
                     group.cancelAll()
                     for slot in slots { await bridge.dropAttempt(slot: slot) }
-                    return .failure(BridgeError.runtime(failures.joined(separator: "；")))
+                    let message = failures.joined(separator: "；")
+                    return .failure(timedOut ? BridgeError.connectionTimeout(message) : BridgeError.runtime(message))
                 }
             }
             return .failure(BridgeError.runtime("无法连接"))
@@ -432,7 +491,12 @@ public final class HostSession {
 
     /// The adopted route is live: list, reopen open conversations (their rows stay on screen and
     /// refresh from the new tail), watch workspaces, measure.
-    private func attach(_ route: HostRoute, info: ServerInfo, bridge: PaseoBridge) async throws {
+    private func attach(_ route: HostRoute, info: ServerInfo, bridge: PaseoBridge) async {
+        guard !stopped else { return }
+        cancelRetry()
+        retryDelay = 1
+        invalidateDirectoryRead()
+        let epoch = directoryEpoch
         let switched = activeRouteID != nil && activeRouteID != route.id && connection == .connected
         server = info
         activeRouteID = route.id
@@ -445,28 +509,31 @@ public final class HostSession {
         Task { [weak self] in _ = try? await self?.providers(cwd: nil) }
         // A slow page of workspaces must never delay APNs or Live Activity registration.
         await registerPushTokens(on: bridge)
+        guard epoch == directoryEpoch, connection == .connected else { return }
         // Pins, and workspace titles as they change (a rename elsewhere, a generated title). Started
         // alongside the list: over a relay each page takes seconds, and pins arrive page by page.
         let pinsTask = Task { [weak self] in
             do { try await bridge.listPins() } catch { self?.record("warn", "工作区列表加载失败：\(error.localizedDescription)") }
         }
-        do {
-            try await bridge.listAgents(hasVisibleAgents: hasVisibleAgents)
-            for agentId in openAgents {
-                if info.supportsFolders || agents[agentId] == nil {
+        // A relay can take many seconds to download the full directory. Resubscribe the
+        // visible conversation and terminal immediately, in parallel with the directory.
+        for agentId in openAgents {
+            Task { [weak self] in
+                guard let self, self.directoryEpoch == epoch, self.openAgents.contains(agentId) else { return }
+                if info.supportsFolders || self.agents[agentId] == nil {
                     Task { try? await bridge.getAgentDetail(agentId) }
                 }
-                try? await bridge.watchProviderChildren(agentId)
-                try? await bridge.watchQueue(agentId)
+                async let children: Void = bridge.watchProviderChildren(agentId)
+                async let queue: Void = bridge.watchQueue(agentId)
                 _ = try? await bridge.openTimeline(agentId: agentId)
+                _ = try? await (children, queue)
             }
-            // A new route is a new client: its terminals need subscribing again, with a restore.
-            for terminal in terminalConnections.values { Task { await attach(terminal) } }
-        } catch {
-            pinsTask.cancel()
-            throw error
         }
+        for terminal in terminalConnections.values { Task { await attach(terminal) } }
+        await loadDirectory(on: bridge)
+        guard epoch == directoryEpoch, connection == .connected else { return }
         await pinsTask.value
+        guard epoch == directoryEpoch, connection == .connected else { return }
         Task { await loadPinnedAgents(bridge) }
         latencyMs = try? await bridge.ping()
     }
@@ -474,7 +541,7 @@ public final class HostSession {
     // MARK: - Routes
 
     /// Connected on a less preferred route (relay): try the preferred ones (LAN) and switch when one
-    /// connects. The open conversation stays on screen. Runs on foreground, network changes and new routes.
+    /// connects. The open conversation stays on screen. Runs on network changes and new routes.
     public func upgradeRoute() {
         guard !stopped, connection == .connected, upgradeTask == nil, host.pinnedRouteID == nil,
               let active = activeRouteID else { return }
@@ -487,15 +554,15 @@ public final class HostSession {
             guard let bridge = try? await bridgeReady?.value,
                   let (route, info) = try? await race(better, on: bridge, purpose: "upgrade", generation: generation),
                   !Task.isCancelled else { return }
-            try? await attach(route, info: info, bridge: bridge)
+            await attach(route, info: info, bridge: bridge)
         }
     }
 
     /// The network changed: on LAN, leaving it fails over at once; on relay, LAN may be back.
     public func networkChanged(hasLocalNetwork: Bool) {
-        guard !stopped else { return }
+        guard !stopped, !suspended else { return }
         if connection != .connected {
-            if case .disconnected = connection, context.autoReconnect(), host.routes.count > 1 { connect() }
+            if context.autoReconnect() { resumeConnection() }
             return
         }
         // A pinned route stays put; the SDK keeps retrying it.
@@ -542,7 +609,9 @@ public final class HostSession {
         replacingClient = false
         connectTask?.cancel()
         upgradeTask?.cancel()
-        failoverTask?.cancel()
+        cancelRetry()
+        cancelFailover()
+        invalidateDirectoryRead()
         saveTask?.cancel()
         if persisting { persist() }
         connection = .idle
@@ -595,15 +664,18 @@ public final class HostSession {
     // MARK: - Events
 
     func handle(_ event: BridgeEvent) {
+        guard !stopped else { return }
         switch event {
-        case .connection(let status, let error):
+        case .connection(let status, let error, let retrying):
             if replacingClient { return }
             switch status {
             case "connecting" where connection != .connected: connection = .connecting
             case "connected":
                 let wasDown = connection != .connected
                 connection = .connected
-                failoverTask?.cancel()
+                cancelFailover()
+                cancelRetry()
+                retryDelay = 1
                 // The SDK resubscribes on its own socket reconnect; attaching again makes sure the
                 // screen is restored even when that resubscribe was refused.
                 if wasDown {
@@ -615,6 +687,8 @@ public final class HostSession {
                 }
             case "disconnected":
                 connection = .disconnected(error)
+                isRetrying = retrying && context.autoReconnect()
+                invalidateDirectoryRead()
                 if devicePushToken != nil { pushStatus = .waiting }
                 agentsAreLive = false
                 for terminal in terminalConnections.values { terminal.connectionLost() }
@@ -632,8 +706,8 @@ public final class HostSession {
                 Task {
                     guard let bridge = try? await connectedBridge() else { return }
                     if regainedDirectory {
-                        _ = try? await bridge.listAgents(hasVisibleAgents: hasVisibleAgents)
-                        try? await bridge.listPins()
+                        await loadDirectory(on: bridge)
+                        _ = try? await bridge.listPins()
                     }
                     for agentId in openAgents {
                         if gainedQueue { try? await bridge.watchQueue(agentId) }
@@ -656,6 +730,8 @@ public final class HostSession {
             if let pinned = pinnedArchived[agent.id], let updated = withFolder(from: agent, in: pinned) {
                 pinnedArchived[agent.id] = updated
             }
+        case .archivePreview(let firstPages):
+            if archived == nil && connection == .connected { receiveArchived(firstPages) }
         case .agents(let reset, let upserts, let removals):
             receiveAgents(reset: reset, upserts: upserts, removals: removals)
         case .pins(let reset, let pins):
@@ -774,13 +850,59 @@ public final class HostSession {
         if !changed.isEmpty || !removed.isEmpty { context.agentsChanged(changed, removed) }
     }
 
+    private func cancelRetry() {
+        retryTask?.cancel()
+        retryTask = nil
+        isRetrying = false
+    }
+
+    // The SDK stops retrying once an unadopted attempt hits its deadline. Only a
+    // transient timeout gets another race. Bad credentials and foreign hosts do not.
+    private func scheduleRetry() {
+        guard !stopped, !suspended, context.autoReconnect(), retryTask == nil else { return }
+        isRetrying = true
+        let delay = retryDelay
+        retryDelay = min(30, delay * 2)
+        retryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, !self.stopped, !self.suspended else { return }
+            self.retryTask = nil
+            self.isRetrying = false
+            guard self.context.autoReconnect(), self.activeRouteID == nil else { return }
+            self.reconnectIfNeeded()
+        }
+    }
+
+    private func cancelFailover() {
+        failoverTask?.cancel()
+        failoverTask = nil
+    }
+
+    /// The SDK is already redialing the adopted route. Give other routes a chance
+    /// without tearing that socket down halfway through a slow relay handshake.
     private func scheduleFailover() {
-        guard host.routes.count > 1, host.pinnedRouteID == nil, !stopped, context.autoReconnect(), failoverTask == nil else { return }
+        guard host.routes.count > 1, host.pinnedRouteID == nil, !stopped, !suspended,
+              context.autoReconnect(), failoverTask == nil, let active = activeRouteID,
+              let bridge = startedBridge else { return }
+        let generation = routeGeneration
         failoverTask = Task {
-            defer { failoverTask = nil }
-            try? await Task.sleep(for: .seconds(3))
-            guard !Task.isCancelled, !stopped, connection != .connected else { return }
-            connect()
+            defer { if !Task.isCancelled { failoverTask = nil } }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard !stopped, !suspended, generation == routeGeneration, connection != .connected,
+                      context.autoReconnect(), host.pinnedRouteID == nil else { return }
+                let alternatives = context.routes().filter { $0.route.id != active }
+                guard !alternatives.isEmpty else { return }
+                do {
+                    guard let (route, info) = try await race(alternatives, on: bridge, purpose: "fallback",
+                                                            generation: generation),
+                          generation == routeGeneration, !stopped else { return }
+                    await attach(route, info: info, bridge: bridge)
+                    return
+                } catch BridgeError.connectionTimeout {
+                    continue
+                } catch { return }
+            }
         }
     }
 
@@ -879,7 +1001,10 @@ public final class HostSession {
     public func loadArchived() async {
         guard let bridge = try? await connectedBridge() else { return }
         do {
-            receiveArchived(try await bridge.listArchived())
+            let epoch = directoryEpoch
+            let result = try await bridge.listArchived(preview: archived == nil)
+            guard epoch == directoryEpoch, connection == .connected, !stopped else { return }
+            receiveArchived(result)
         } catch {
             record("error", "已归档列表加载失败：\(error.localizedDescription)")
         }
@@ -922,14 +1047,17 @@ public final class HostSession {
         if server?.supportsFolders == true || agents[agentId] == nil {
             Task { try? await bridge.getAgentDetail(agentId) }
         }
-        try? await bridge.watchProviderChildren(agentId)
-        try? await bridge.watchQueue(agentId)
+        // The queue and child subscriptions must not serialize the visible timeline request.
+        async let children: Void = bridge.watchProviderChildren(agentId)
+        async let queue: Void = bridge.watchQueue(agentId)
         guard openAgents.contains(agentId) else { return }
         do {
             try await bridge.openTimeline(agentId: agentId)
         } catch {
             model.error = error.localizedDescription
         }
+        _ = try? await (children, queue)
+        guard openAgents.contains(agentId) else { return }
         // Opening a finished conversation reads it, as in the official app; a pending
         // permission keeps its attention until answered.
         if let agent = agents[agentId], agent.isUnread, agent.attentionReason != "permission", context.allowsMutations() {
@@ -1176,6 +1304,7 @@ public final class HostSession {
         guard let current = inventory.agents.first(where: { $0.id == agent.id && $0.folderProject == project }) else {
             throw BridgeError.runtime("会话已离开此项目")
         }
+        guard current.folderKey == agent.folderKey else { throw BridgeError.runtime("会话的文件夹已更改") }
         let value: AgentFolder?
         switch destination {
         case .existing(let key):
@@ -1192,7 +1321,6 @@ public final class HostSession {
             }
             value = folder
         case .loose:
-            guard current.folderKey == agent.folderKey else { throw BridgeError.runtime("会话的文件夹已更改") }
             if current.folder == nil { return }
             value = nil
         }

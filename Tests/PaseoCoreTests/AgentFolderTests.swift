@@ -224,3 +224,27 @@ private func conversation(_ id: String, host: UUID, project: String? = "project-
     #expect(archivePlan.map(\.header) == [.row, .section])
     #expect(archivePlan.flatMap(\.agents).map(\.id) == [archived.id])
 }
+
+@Test func folderBrowserSeparatesHostsAndOffersOnlyLooseSessionsInTheSameProject() throws {
+    let a = UUID(), b = UUID()
+    let folder = try #require(AgentFolder(id: "same", name: "Demo", updatedAt: 1))
+    let member = conversation("member", host: a, folder: folder)
+    let other = conversation("member", host: b, folder: folder)
+    let loose = conversation("fresh", host: a)
+    let hidden = conversation("hidden", host: a, folder: folder)
+    let hiddenProject = conversation("not-listed", host: a, project: "secret", folder: folder)
+    var archived = conversation("old", host: a)
+    archived.archivedAt = 2
+    let all = [member, member, hidden, hiddenProject, other, archived, loose,
+               conversation("elsewhere", host: a, project: "other"), conversation("also", host: b)]
+    let exclusions: (agents: Set<String>, projects: Set<String>) = ([hidden.key], [hiddenProject.scopedProjectKey])
+    let index = AgentFolderIndex(agents: all, host: nil, hidden: exclusions)
+    #expect(index.groups.count == 2)
+    let group = try #require(index.groups.first { $0.key.hostID == a })
+    #expect(group.count == 1)
+    #expect(index.members[group.key]?.map(\.key) == [member.key])
+    #expect(index.candidates(for: group).map(\.key) == [loose.key])
+    let filtered = AgentFolderIndex(agents: all, host: b, hidden: exclusions)
+    #expect(filtered.groups.map(\.key) == [other.folderKey!])
+    #expect(filtered.candidates(for: nil).map(\.id) == ["also"])
+}
