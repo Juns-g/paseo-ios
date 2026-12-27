@@ -170,6 +170,7 @@ public final class AppStore {
             allowsMutations: { [weak self] in self?.allowsMutations ?? false },
             record: { [weak self] level, message in self?.record(level, message) },
             agentsChanged: { [weak self] agents, removed in self?.agentsChanged(on: id, agents, removed: removed) },
+            activityDetail: { [weak self] agent in self?.onAgentsChanged?([agent]) },
             learnedServerId: { [weak self] serverId in self?.learn(serverId, for: id) }))
         sessions[id] = session
         session.setDevicePushToken(devicePushToken)
@@ -442,9 +443,9 @@ public final class AppStore {
 
     /// Call when the app returns to the foreground.
     public func didBecomeActive() {
-        if autoReconnect { reconnectIfNeeded() }
-        // Home again: a host on its relay route switches back to LAN if it answers.
-        for session in sessions.values { session.upgradeRoute() }
+        // Network changes already trigger route upgrades. Returning to an unchanged network
+        // must not race a second client with the same identity against a healthy relay.
+        if autoReconnect { for session in sessions.values { session.resumeConnection() } }
     }
 
     public func reconnectIfNeeded() {
@@ -452,9 +453,13 @@ public final class AppStore {
     }
 
     /// Call when the app goes to the background.
-    public func persist() {
+    public func persist(suspend: Bool = true) {
+        for session in sessions.values { session.persist() }
+        if suspend { suspendAttempts() }
+    }
+
+    public func suspendAttempts() {
         for session in sessions.values {
-            session.persist()
             // A notification answer keeps its connect: it holds a background task for it.
             if answersInFlight == 0 { session.suspendAttempts() }
         }

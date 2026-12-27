@@ -7,6 +7,7 @@ struct ConversationView: View {
     @Environment(Router.self) private var router
     @Environment(\.isSplitLayout) private var isSplitLayout
     @State private var model: TimelineModel?
+    @State private var owner = UUID()
     /// Folds, steps and long prompts the user toggled away from their default.
     @State private var flipped: Set<String> = []
     @State private var errorDetail: Detail<String>?
@@ -84,7 +85,7 @@ struct ConversationView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let agent {
                 // The cards and composer share the transcript's readable column on a wide iPad.
-                BottomPanel(agent: agent)
+                BottomPanel(agent: agent, draft: router.draft(for: ref))
                     .readableColumn()
                     .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }) { panelTop = $0 }
             }
@@ -109,6 +110,7 @@ struct ConversationView: View {
             #if DEBUG
             TranscriptBench.shared.opened()
             #endif
+            router.claim(ref, owner: owner)
             LastPlaceStore.remember(ref)
             images.attach(store: store, ref: ref)
             model = store.timeline(for: ref)
@@ -117,7 +119,11 @@ struct ConversationView: View {
             #endif
             await store.open(ref)
         }
-        .onDisappear { store.close(ref) }
+        .onDisappear { router.release(ref, owner: owner, store: store) }
+        .onChange(of: agent, initial: true) { _, current in
+            guard let current, store.sessions[ref.hostID]?.agentsAreLive == true else { return }
+            LiveActivityCenter.shared.viewing(current)
+        }
     }
 
     @ViewBuilder

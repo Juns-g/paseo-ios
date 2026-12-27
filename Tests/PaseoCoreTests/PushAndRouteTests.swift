@@ -7,7 +7,7 @@ import PaseoLiveActivity
     let token = Data([0x0a, 0xff, 0x00, 0x7b])
     #expect(PushToken.device(token, environment: .sandbox) == "apns:sandbox:0aff007b")
     #expect(PushToken.device(token, environment: .production) == "apns:production:0aff007b")
-    #expect(PushToken.liveActivity(token, activityId: "A1-B2", environment: .production) == "apns-la:production:A1-B2:0aff007b")
+    #expect(PushToken.liveActivity(token, for: AgentRef(hostID: UUID(), agentId: "A1-B2"), environment: .production) == "apns-la:production:A1-B2:0aff007b")
 }
 
 @Test func pushEnvironmentFromTheProvisioningProfile() {
@@ -107,4 +107,11 @@ private func agent(status: String, bucket: StatusBucket, pending: [PermissionReq
     #expect(waiting.status == .waiting && waiting.detail == "Bash" && waiting.differs(from: running))
     #expect(AgentActivityState(agent: agent(status: "error", bucket: .failed, error: "boom"), hostName: "m", now: now).status == .error)
     #expect(AgentActivityState(agent: agent(status: "idle", bucket: .attention), hostName: "m", now: now).status.isFinal)
+}
+
+@Test func liveActivityRecognisesPendingWithoutInlineDetailsAndInitialising() {
+    let waiting = AgentActivityState(agent: agent(status: "running", bucket: .needsInput), hostName: "fixture")
+    #expect(waiting.status == .waiting)
+    let startup = AgentActivityState(agent: agent(status: "initializing", bucket: .done), hostName: "fixture")
+    #expect(startup.status == .running)
 }

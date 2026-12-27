@@ -11,9 +11,11 @@ extension AgentActivityState {
         if let pending = agent.pendingPermissions.first {
             status = .waiting
             detail = pending.title
-        } else if agent.isRunning || agent.bucket == .running {
+        } else if agent.bucket == .needsInput || agent.attentionReason == "permission" {
+            status = .waiting
+        } else if agent.isRunning || agent.bucket == .running || agent.status == "initializing" {
             status = .running
-        } else if agent.bucket == .failed {
+        } else if agent.bucket == .failed || agent.status == "error" {
             status = .error
             detail = agent.lastError
         } else {

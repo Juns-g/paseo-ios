@@ -117,6 +117,10 @@ public final class PaseoBridge: @unchecked Sendable {
         try await request("probe", ConnectArgs(target: target, clientId: clientId, appVersion: appVersion, reconnect: false, serverId: serverId))
     }
 
+    public func resumeConnection() async throws {
+        try await perform("resumeConnection", [String: String]())
+    }
+
     public func disconnect() async throws {
         try await perform("disconnect", [String: String]())
     }

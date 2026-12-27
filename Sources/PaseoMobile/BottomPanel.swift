@@ -14,6 +14,7 @@ import SwiftUI
 /// floating over the thread.
 struct BottomPanel: View {
     let agent: AgentSummary
+    let draft: ConversationDraft
     @Environment(AgentActions.self) private var actions
     @Environment(AppStore.self) private var store
 
@@ -44,7 +45,7 @@ struct BottomPanel: View {
                 UsageLimitCard(info: limit)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            Composer(agent: agent)
+            Composer(agent: agent, draft: draft)
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
@@ -71,33 +72,39 @@ struct BottomPanel: View {
 
 // MARK: - Composer
 
+/// A fold replaces the navigation hierarchy. The draft and in-flight send belong to the
+/// host and conversation, so the replacement cannot lose input or send it a second time.
+@MainActor @Observable final class ConversationDraft {
+    var text = ""
+    var sourceAttachments: [String] = []
+    var images: [ImageAttachment] = []
+    var isSending = false
+    var failure: String?
+    var identity = SendIdentity<SendInput>()
+    /// Reuse the original send decision when retrying with the same identity.
+    var sentDecision: SendBehavior.Decision?
+}
+
+struct SendInput: Hashable, Sendable {
+    var text: String
+    var images: [UUID]
+    var sourceAttachments: [String]
+    var alternate: Bool
+}
+
 private struct Composer: View {
     let agent: AgentSummary
+    @Bindable var draft: ConversationDraft
     @Environment(AppStore.self) private var store
     @AppStorage(Pref.sendBehavior) private var behavior = SendBehavior.steer
-    @State private var text = ""
-    @State private var isSending = false
-    @State private var failure: String?
     @State private var providers: [ProviderInfo] = []
     @State private var launch = LaunchPreferences.load()
     @State private var showsModels = false
     @State private var sendHint: String?
     @State private var hintSequence = 0
-    @State private var sourceAttachments: [String] = []
-    @State private var images: [ImageAttachment] = []
     @State private var showsPhotoPicker = false
     @State private var pickedPhotos: [PhotosPickerItem] = []
-    @State private var identity = SendIdentity<SendInput>()
-    /// The decision of the send `identity` holds, reused when it is retried.
-    @State private var sentDecision: SendBehavior.Decision?
     @State private var focusRequest = 0
-
-    private struct SendInput: Hashable, Sendable {
-        var text: String
-        var images: [UUID]
-        var sourceAttachments: [String]
-        var alternate: Bool
-    }
 
     var body: some View {
         VStack(spacing: 8) {
@@ -122,20 +129,20 @@ private struct Composer: View {
                     .transition(.opacity)
                     .accessibilityAddTraits(.updatesFrequently)
             }
-            if !images.isEmpty {
-                AttachmentStrip(images: images) { removed in images.removeAll { $0.id == removed.id } }
+            if !draft.images.isEmpty {
+                AttachmentStrip(images: draft.images) { removed in draft.images.removeAll { $0.id == removed.id } }
                     .transition(.opacity)
             }
-            if !sourceAttachments.isEmpty {
-                Button("\(sourceAttachments.count) 个附件 · 移除", systemImage: "paperclip") { sourceAttachments = [] }
+            if !draft.sourceAttachments.isEmpty {
+                Button("\(draft.sourceAttachments.count) 个附件 · 移除", systemImage: "paperclip") { draft.sourceAttachments = [] }
                     .font(.footnote)
             }
             ComposerBar(
-                text: $text,
+                text: $draft.text,
                 placeholder: placeholder,
-                showsStop: agent.isRunning && trimmed.isEmpty && images.isEmpty && sourceAttachments.isEmpty,
-                canSend: !trimmed.isEmpty || !images.isEmpty || !sourceAttachments.isEmpty,
-                isBusy: isSending,
+                showsStop: agent.isRunning && trimmed.isEmpty && draft.images.isEmpty && draft.sourceAttachments.isEmpty,
+                canSend: !trimmed.isEmpty || !draft.images.isEmpty || !draft.sourceAttachments.isEmpty,
+                isBusy: draft.isSending,
                 flagsPlus: (contextUsage ?? 0) > 0.85,
                 alternateTitle: behavior.alternateTitle(isRunning: agent.isRunning, hasPendingPermission: !agent.pendingPermissions.isEmpty),
                 onAlternate: { send(alternate: true) },
@@ -148,8 +155,8 @@ private struct Composer: View {
         }
         .animation(.snappy, value: agent.ref.flatMap { store.queues[$0] })
         .animation(.easeOut(duration: 0.25), value: sendHint)
-        .animation(.snappy, value: images.map(\.id))
-        .failureAlert($failure)
+        .animation(.snappy, value: draft.images.map(\.id))
+        .failureAlert($draft.failure)
         .sheet(isPresented: $showsModels) {
             ModelPicker(providerId: agent.provider, provider: provider, selected: agent.model, preferences: $launch) {
                 change(.model, to: $0)
@@ -158,23 +165,23 @@ private struct Composer: View {
         .photosPicker(
             isPresented: $showsPhotoPicker,
             selection: $pickedPhotos,
-            maxSelectionCount: max(1, ImageAttachments.maxCount - images.count),
+            maxSelectionCount: max(1, ImageAttachments.maxCount - draft.images.count),
             matching: .images
         )
         .onChange(of: pickedPhotos) { _, items in
             guard !items.isEmpty else { return }
             pickedPhotos = []
             Task {
-                let result = await ImageAttachments.load(items, held: images)
-                images += result.added
-                if let problem = result.problem { failure = problem }
+                let result = await ImageAttachments.load(items, held: draft.images)
+                draft.images += result.added
+                if let problem = result.problem { draft.failure = problem }
             }
         }
         // 编辑后重发 / a prompt restored after a rewind: into the field, never sent by itself.
         .onChange(of: agent.ref.flatMap { store.composerFills[$0]?.id }, initial: true) {
             guard let ref = agent.ref, let fill = store.composerFills[ref] else { return }
             store.consumeComposerFill(ref, id: fill.id)
-            text = fill.apply(to: text)
+            draft.text = fill.apply(to: draft.text)
             focusRequest += 1
         }
         .task(id: agent.provider) {
@@ -190,45 +197,45 @@ private struct Composer: View {
 
     // MARK: Send / stop
 
-    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmed: String { draft.text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func send(alternate: Bool) {
         // One send at a time: a second tap mustn't allocate an id or decide again while the first runs.
-        guard !isSending else { return }
+        guard !draft.isSending else { return }
         guard let ref = agent.ref else {
-            failure = "不知道这个会话在哪台主机上"
+            draft.failure = "不知道这个会话在哪台主机上"
             return
         }
         let message = trimmed
-        let held = images
-        let attachments = sourceAttachments
+        let held = draft.images
+        let attachments = draft.sourceAttachments
         let input = SendInput(text: message, images: held.map(\.id), sourceAttachments: attachments, alternate: alternate)
         // A retry of the same send keeps its message id and the steer / interrupt / queue decided first.
-        let decision = identity.existingKey(for: input) != nil
-            ? (sentDecision ?? store.decide(ref, behavior: behavior, alternate: alternate))
+        let decision = draft.identity.existingKey(for: input) != nil
+            ? (draft.sentDecision ?? store.decide(ref, behavior: behavior, alternate: alternate))
             : store.decide(ref, behavior: behavior, alternate: alternate)
-        let messageId = identity.key(for: input)
-        sentDecision = decision
+        let messageId = draft.identity.key(for: input)
+        draft.sentDecision = decision
         perform(.light) {
             let result = try await store.submit(message, to: ref, decision: decision,
                                                 images: held.map(\.outgoing), attachments: attachments, messageId: messageId)
-            identity.reset()
-            sentDecision = nil
-            text = ""
-            images.removeAll { image in held.contains { $0.id == image.id } }
-            sourceAttachments = []
+            draft.identity.reset()
+            draft.sentDecision = nil
+            if trimmed == message { draft.text = "" }
+            draft.images.removeAll { image in held.contains { $0.id == image.id } }
+            if draft.sourceAttachments == attachments { draft.sourceAttachments = [] }
             showSendHint(result)
         }
     }
 
     /// A queued message back in the composer (whatever was typed stays in front of it).
     private func edit(_ queued: String) {
-        text = trimmed.isEmpty ? queued : "\(text)\n\(queued)"
+        draft.text = trimmed.isEmpty ? queued : "\(draft.text)\n\(queued)"
     }
 
-    private func restore(_ draft: QueuedDraft) {
-        edit(draft.text)
-        sourceAttachments += draft.attachments
+    private func restore(_ queued: QueuedDraft) {
+        edit(queued.text)
+        draft.sourceAttachments += queued.attachments
     }
 
     private func showSendHint(_ result: AppStore.SubmitResult) {
@@ -253,12 +260,12 @@ private struct Composer: View {
     }
 
     private func perform(_ haptic: Haptics.Kind, _ action: @escaping () async throws -> Void) {
-        isSending = true
-        failure = nil
+        draft.isSending = true
+        draft.failure = nil
         Haptics.play(haptic)
         Task {
-            defer { isSending = false }
-            do { try await action() } catch { failure = failureText(error) }
+            defer { draft.isSending = false }
+            do { try await action() } catch { draft.failure = failureText(error) }
         }
     }
 
@@ -277,7 +284,7 @@ private struct Composer: View {
         } label: {
             Label("照片", systemImage: "photo")
         }
-        .disabled(images.count >= ImageAttachments.maxCount)
+        .disabled(draft.images.count >= ImageAttachments.maxCount)
         if !hasSettings {
             Button {} label: { Text(providers.isEmpty ? "正在加载…" : "没有可调整的设置") }
                 .disabled(true)

@@ -1,3 +1,4 @@
+import ActivityKit
 import PaseoCore
 import SwiftUI
 import UIKit
@@ -22,6 +23,7 @@ struct NotificationSection: View {
             LabeledContent("推送通道") {
                 Text(tokenText).multilineTextAlignment(.trailing)
             }
+            LabeledContent("实时活动", value: ActivityAuthorizationInfo().areActivitiesEnabled ? "已开启" : "系统已关闭")
             ForEach(store.enabledSessions, id: \.id) { session in
                 LabeledContent(session.host.name) {
                     Text(statusText(session.pushStatus)).multilineTextAlignment(.trailing)
@@ -31,7 +33,7 @@ struct NotificationSection: View {
         } header: {
             Text("通知")
         } footer: {
-            Text("需要守护进程支持原生推送（apns 令牌）。每次连接主机都会重新登记这台设备，运行中的智能体也会显示在灵动岛和锁屏上。")
+            Text("发起任务或打开运行中的会话后，可在锁屏和灵动岛查看进度。后台更新需要对应主机支持并已配置 Apple 推送。")
         }
         .task { await push.refreshAuthorization() }
     }
@@ -57,7 +59,7 @@ struct NotificationSection: View {
         switch status {
         case .noToken: "—"
         case .waiting: "等待连接"
-        case .sent(let date): "已登记 · \(date.formatted(date: .omitted, time: .shortened))"
+        case .sent(let date): "已发送登记 · \(date.formatted(date: .omitted, time: .shortened))"
         case .failed(let message): "失败：\(message)"
         }
     }

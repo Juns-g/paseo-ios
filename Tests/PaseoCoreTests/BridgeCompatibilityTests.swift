@@ -238,6 +238,7 @@ private final class BridgeFixture: @unchecked Sendable {
             return;
         }
         if (frame.type === "ping") {
+            __native.post(JSON.stringify({ type: "fixtureProbe", id }));
             fixtureReceive(id, { type: "pong" });
             return;
         }
@@ -383,7 +384,7 @@ private final class BridgeFixture: @unchecked Sendable {
                 }
                 break;
             case "register_push_token":
-                __native.post(JSON.stringify({ type: "fixtureRegister", marker: message.token }));
+                __native.post(JSON.stringify({ type: "fixtureRegister", marker: message.token, events: message.preferences?.events }));
                 break;
             case "push.unregister.request":
                 respond("push.unregister.response", {});
@@ -866,4 +867,32 @@ func bridgeDirectoryDiscardsSupersededPages(heldPage: String) async throws {
         _ = try await old
     }
     #expect(try await fixture.directoryEvents().dropFirst(initialEvents.count).map(\.reset) == [true])
+}
+
+@Test func nativeNotificationRegistrationIncludesAllTurnOutcomes() async throws {
+    let fixture = BridgeFixture()
+    try await fixture.start()
+    defer { fixture.shutdown() }
+    let _: ServerInfo = try await fixture.request("connect", fixtureConnect)
+    struct Registration: Decodable, Sendable { let events: [String: Bool]? }
+    let token = PushToken.device(Data(repeating: 42, count: 32), environment: .production)
+    let _: [String: String] = try await fixture.call("registerPushToken", ["token": token])
+    let posts = try await fixture.events(of: "fixtureRegister", as: Registration.self)
+    #expect(posts.count == 1)
+    #expect(posts.first?.events?["agentError"] == true)
+    #expect(posts.first?.events?["agentPermission"] == true)
+    #expect(posts.first?.events?["agentFinished"] == true)
+}
+
+@Test func foregroundVerifiesExistingSocketWithoutAnotherHello() async throws {
+    let fixture = BridgeFixture()
+    try await fixture.start()
+    defer { fixture.shutdown() }
+    let _: ServerInfo = try await fixture.request("connect", fixtureConnect)
+    struct Probe: Decodable, Sendable { let type: String }
+    let _: [String: String] = try await fixture.call("resumeConnection")
+    let probes = try await fixture.events(of: "fixtureProbe", as: Probe.self)
+    #expect(probes.count == 1)
+    let hellos = try await fixture.events(of: "fixtureHello", as: FixtureHello.self)
+    #expect(hellos.count == 1)
 }

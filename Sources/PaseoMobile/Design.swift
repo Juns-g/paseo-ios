@@ -145,7 +145,30 @@ final class Router {
 
     /// Conversations carry their host, so opening one never reaches another Mac's daemon. The phone
     /// pushes it; the iPad split view shows its last entry as the detail, so a resize keeps it open.
-    var path: [AgentRef] = []
+    var path: [AgentRef] = [] {
+        didSet {
+            // Retain only the current navigation path, never a disk copy of photos or draft text.
+            drafts = drafts.filter { path.contains($0.key) }
+        }
+    }
+    @ObservationIgnored private var drafts: [AgentRef: ConversationDraft] = [:]
+    func draft(for ref: AgentRef) -> ConversationDraft {
+        if let existing = drafts[ref] { return existing }
+        let draft = ConversationDraft()
+        drafts[ref] = draft
+        return draft
+    }
+
+    // A fold can mount the other navigation container before the old one disappears.
+    @ObservationIgnored private var owners: [AgentRef: UUID] = [:]
+    func claim(_ ref: AgentRef, owner: UUID) {
+        owners[ref] = owner
+    }
+    func release(_ ref: AgentRef, owner: UUID, store: AppStore) {
+        guard owners[ref] == owner else { return }
+        owners[ref] = nil
+        store.close(ref)
+    }
     var showsSettings = false
     var newConversation: NewConversation?
     /// The iPad sidebar's visibility (it can be hidden with the sidebar button).

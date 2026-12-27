@@ -128,6 +128,7 @@ public final class HostSession {
         var record: (_ level: String, _ message: String) -> Void
         /// Agents changed: their latest state, and ids that left the live list.
         var agentsChanged: (_ agents: [AgentSummary], _ removed: [String]) -> Void = { _, _ in }
+        var activityDetail: (_ agent: AgentSummary) -> Void = { _ in }
         /// The daemon's identity, first seen on this connection.
         var learnedServerId: (_ serverId: String) -> Void = { _ in }
     }
@@ -196,11 +197,36 @@ public final class HostSession {
 
     // MARK: - Connection
 
+    /// Let an adopted client recover in place, preserving its SDK subscriptions and queued calls.
+    func resumeConnection() {
+        guard !stopped, context.autoReconnect(), !connectInFlight else { return }
+        guard activeRouteID != nil, let bridge = startedBridge else {
+            reconnectIfNeeded()
+            return
+        }
+        let generation = routeGeneration
+        Task {
+            guard generation == routeGeneration, !stopped else { return }
+            do {
+                try await bridge.resumeConnection()
+                guard generation == routeGeneration, !stopped else { return }
+                if connection != .connected { scheduleFailover() }
+                else if case .sent(let date) = pushStatus, Date.now.timeIntervalSince(date) > 6 * 3600 {
+                    await registerPushTokens(on: bridge)
+                } else if case .failed = pushStatus {
+                    await registerPushTokens(on: bridge)
+                }
+            } catch {
+                if generation == routeGeneration, !stopped { connect() }
+            }
+        }
+    }
+
     /// The app is going to the background: routes still racing are dropped before iOS freezes the
     /// runtime (a frozen attempt holds a socket open that never says hello; the daemon closes it with
     /// 4001 after 15 s). The next foreground reconnects.
     func suspendAttempts() {
-        guard connectTask != nil || upgradeTask != nil else { return }
+        guard connectInFlight || upgradeTask != nil else { return }
         let connecting = connection != .connected
         connectTask?.cancel()
         upgradeTask?.cancel()
@@ -210,7 +236,11 @@ public final class HostSession {
         connectInFlight = false
         replacingClient = false
         if connecting { connection = .disconnected(nil) }
-        Task { try? await bridgeReady?.value.dropAttempts() }
+        let generation = routeGeneration
+        Task {
+            guard let bridge = try? await bridgeReady?.value, generation == routeGeneration else { return }
+            await bridge.dropAttempts()
+        }
     }
 
     public func reconnectIfNeeded() {
@@ -288,23 +318,19 @@ public final class HostSession {
             }
             do {
                 let bridge = try await ensureBridge()
+                guard !Task.isCancelled, generation == routeGeneration, !stopped else { return }
                 // A replaced connect's sockets close before this one's open.
                 if dropping { await bridge.dropAttempts() }
                 // One connection per host: the client being replaced (a dead route, a route given up on)
                 // would otherwise keep reconnecting with this app's client id while the new routes race.
                 if replacing { try? await bridge.disconnect() }
-                // Stopped while the runtime was starting. If `stop()` ran before this runtime existed it
-                // couldn't release it (bridgeReady was still nil then), so release it here.
-                if Task.isCancelled || stopped {
-                    if bridgeReady != nil {
-                        bridgeReady = nil
-                        startedBridge = nil
-                        await bridge.shutdown()
-                    }
-                    return
-                }
+                // stop() owns shutdown. A cancelled generation can share the runtime with its successor.
+                guard !Task.isCancelled, generation == routeGeneration, !stopped else { return }
                 guard let (route, info) = try await race(routes, on: bridge, purpose: "connect", generation: generation) else { return }
                 guard !Task.isCancelled else { return }
+                // The route is already adopted. Slow directory/pin loads must not mask socket events.
+                connectInFlight = false
+                replacingClient = false
                 try await attach(route, info: info, bridge: bridge)
             } catch {
                 guard !Task.isCancelled else { return }
@@ -417,6 +443,8 @@ public final class HostSession {
             coldStart = ColdStart(transport: info.transport, connectedMs: started.elapsedMs, firstListMs: nil)
         }
         Task { [weak self] in _ = try? await self?.providers(cwd: nil) }
+        // A slow page of workspaces must never delay APNs or Live Activity registration.
+        await registerPushTokens(on: bridge)
         // Pins, and workspace titles as they change (a rename elsewhere, a generated title). Started
         // alongside the list: over a relay each page takes seconds, and pins arrive page by page.
         let pinsTask = Task { [weak self] in
@@ -440,8 +468,6 @@ public final class HostSession {
         }
         await pinsTask.value
         Task { await loadPinnedAgents(bridge) }
-        // Push tokens are leased by the daemon; registering on every connect renews the lease.
-        await registerPushTokens(on: bridge)
         latencyMs = try? await bridge.ping()
     }
 
@@ -581,6 +607,7 @@ public final class HostSession {
                 // The SDK resubscribes on its own socket reconnect; attaching again makes sure the
                 // screen is restored even when that resubscribe was refused.
                 if wasDown {
+                    if let bridge = startedBridge { Task { await registerPushTokens(on: bridge) } }
                     for terminal in terminalConnections.values { Task { await attach(terminal) } }
                     for agentId in openAgents where server?.supportsFolders == true || agents[agentId] == nil {
                         Task { try? await connectedBridge().getAgentDetail(agentId) }
@@ -588,6 +615,7 @@ public final class HostSession {
                 }
             case "disconnected":
                 connection = .disconnected(error)
+                if devicePushToken != nil { pushStatus = .waiting }
                 agentsAreLive = false
                 for terminal in terminalConnections.values { terminal.connectionLost() }
                 record("warn", "连接断开\(error.map { "：\($0)" } ?? "")")
@@ -615,6 +643,7 @@ public final class HostSession {
             }
         case .agentDetail(let incoming):
             let agent = stamped(incoming)
+            context.activityDetail(agent)
             if openAgents.contains(agent.id), agentDetails[agent.id] != agent { agentDetails[agent.id] = agent }
             if let live = agents[agent.id], let updated = withFolder(from: agent, in: live) {
                 agents[agent.id] = updated
@@ -1387,6 +1416,11 @@ public final class HostSession {
         }
     }
 
+    public func refreshActivity(_ agentId: String) async {
+        guard connection == .connected, let bridge = startedBridge else { return }
+        try? await bridge.getAgentDetail(agentId)
+    }
+
     /// A Live Activity's update token, kept until `removeActivityPushToken` (the activity ended).
     public func registerActivityPushToken(_ token: String) {
         guard activityPushTokens.insert(token).inserted else { return }
@@ -1404,12 +1438,14 @@ public final class HostSession {
         if let token = devicePushToken {
             do {
                 try await bridge.registerPushToken(token)
-                pushStatus = .sent(.now)
+                if connection == .connected, token == devicePushToken { pushStatus = .sent(.now) }
             } catch {
-                pushStatus = .failed(error.localizedDescription)
+                if connection == .connected, token == devicePushToken { pushStatus = .failed(error.localizedDescription) }
             }
         }
-        for token in activityPushTokens { try? await bridge.registerPushToken(token) }
+        for token in activityPushTokens where activityPushTokens.contains(token) {
+            try? await bridge.registerPushToken(token)
+        }
     }
 
     // MARK: - Overview (read only)

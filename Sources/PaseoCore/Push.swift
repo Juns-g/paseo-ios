@@ -46,10 +46,9 @@ public enum PushToken {
         "apns:\(environment.rawValue):\(hex(token))"
     }
 
-    /// A Live Activity's update token: `apns-la:<sandbox|production>:<activityId>:<hex>` (agreed with the
-    /// daemon side, F2).
-    public static func liveActivity(_ token: Data, activityId: String, environment: PushEnvironment) -> String {
-        "apns-la:\(environment.rawValue):\(activityId):\(hex(token))"
+    /// The daemon publishes by agent ID. ActivityKit's local identifier is never a routing key.
+    public static func liveActivity(_ token: Data, for ref: AgentRef, environment: PushEnvironment) -> String {
+        "apns-la:\(environment.rawValue):\(ref.agentId):\(hex(token))"
     }
 }
 

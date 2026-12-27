@@ -13,6 +13,7 @@ struct PaseoApp: App {
     @AppStorage(Pref.conversationFontSize) private var fontSize = 17.0
     @AppStorage(Pref.autoReconnect) private var autoReconnect = true
     @Environment(\.scenePhase) private var scenePhase
+    @State private var handoff = BackgroundHandoff()
 
     init() {
         Pref.migrate()
@@ -56,8 +57,13 @@ struct PaseoApp: App {
         .commands { PaseoCommands(store: store, router: router) }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
-            case .active: store.didBecomeActive()
-            case .background: store.persist()
+            case .active:
+                handoff.cancel()
+                store.didBecomeActive()
+                PushCenter.shared.resume()
+                LiveActivityCenter.shared.resume()
+            case .background:
+                handoff.begin(store)
             default: break
             }
         }
@@ -174,36 +180,58 @@ struct RootView: View {
     }
 }
 
-/// The 对话 tab. A regular width (iPad full screen, landscape or portrait, and wide windows) gets the
-/// sidebar; compact (iPhone, Slide Over, narrow windows) keeps the phone's stack. Both read
-/// `router.path`, so resizing keeps the open conversation.
+/// The regular and compact navigation containers share the same conversation history.
 private struct ChatsRoot: View {
-    @Environment(Router.self) private var router
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
-        @Bindable var router = router
-        if sizeClass == .regular {
-            SplitRoot()
-        } else {
-            NavigationStack(path: $router.path) {
-                ConversationListView()
-                    .navigationDestination(for: AgentRef.self) { ConversationView(ref: $0) }
-            }
-        }
+        if sizeClass == .regular { SplitRoot() }
+        else { CompactChatsRoot() }
     }
 }
 
-/// iPad: the conversation list as a collapsible sidebar (about 320 pt, as the official app's), and
-/// the selected conversation, or a quiet empty state, as the detail.
+/// At a fold the newly mounted stack can publish an empty path before its destinations
+/// exist. Mount it first and then present the shared history. Discard teardown writes.
+private struct CompactChatsRoot: View {
+    @Environment(Router.self) private var router
+    @State private var presented: [AgentRef] = []
+    @State private var mounted = false
+
+    var body: some View {
+        NavigationStack(path: Binding(get: { presented }, set: { next in
+            guard mounted, next != presented else { return }
+            presented = next
+            router.path = next
+        })) {
+            ConversationListView()
+                .navigationDestination(for: AgentRef.self) { ConversationView(ref: $0) }
+        }
+        .task {
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            presented = router.path
+            mounted = true
+        }
+        .onChange(of: router.path) { _, path in
+            if mounted, presented != path { presented = path }
+        }
+        .onDisappear { mounted = false }
+    }
+}
+
+/// Show the list beside the active thread on unfolded phones and wide iPad windows.
 private struct SplitRoot: View {
     @Environment(Router.self) private var router
 
     var body: some View {
         @Bindable var router = router
         NavigationSplitView(columnVisibility: $router.columnVisibility) {
-            ConversationListView(selection: $router.selection)
-                .navigationSplitViewColumnWidth(min: 260, ideal: 320, max: 440)
+            // SwiftUI clears List selection while it dismantles the sidebar on a fold.
+            // Only a real row choice can replace the shared navigation path.
+            ConversationListView(selection: Binding(
+                get: { router.selection },
+                set: { if let ref = $0, ref != router.selection { router.open(ref) } }))
+                .navigationSplitViewColumnWidth(min: 250, ideal: 286, max: 380)
         } detail: {
             NavigationStack {
                 if let ref = router.selection {
@@ -214,12 +242,10 @@ private struct SplitRoot: View {
                 }
             }
         }
+        .navigationSplitViewStyle(.balanced)
         .environment(\.isSplitLayout, true)
-        // ⌘F asked for the sidebar; once a row is picked, let the system place it again (an overlay
-        // in portrait hides, landscape keeps both columns).
-        .onChange(of: router.selection) {
-            if router.columnVisibility == .all { router.columnVisibility = .automatic }
-        }
+        // On unfolding, show both panes. A subsequent manual hide stays in effect.
+        .onAppear { router.columnVisibility = .all }
     }
 }
 

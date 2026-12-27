@@ -2027,7 +2027,15 @@ async function usageReports({ forceRefresh }: { forceRefresh?: boolean }) {
  * Live Activity tokens beside Expo ones; other daemons ignore what they can't parse.
  */
 async function registerPushToken({ token }: { token: string }) {
-  requireClient().registerPushToken(token);
+  const current = requireClient();
+  // A fire-and-forget call on a dead socket is not a successful registration.
+  if (!current.isConnected) throw new Error("等待主机重新连接");
+  current.registerPushToken(token, token.startsWith("apns:") ? {
+    enabled: true,
+    events: { agentPermission: true, agentFinished: true, agentError: true,
+      terminalNeedsInput: true, terminalFinished: true },
+    plugins: { enabled: true, muted: [] },
+  } : undefined);
   return {};
 }
 
@@ -2043,6 +2051,12 @@ const methods: Record<string, (args: any) => Promise<unknown>> = {
   dropAttempt: async (args: { slot: string }) => dropAttempt(args),
   dropAttempts: async () => dropAttempts(),
   probe,
+  resumeConnection: async () => {
+    // A suspended transport may still look OPEN. The SDK probes first, resets
+    // stale heartbeat deadlines and only replaces a silent transport.
+    requireClient().ensureConnected({ verify: true });
+    return {};
+  },
   disconnect,
   listAgents,
   openTimeline,
