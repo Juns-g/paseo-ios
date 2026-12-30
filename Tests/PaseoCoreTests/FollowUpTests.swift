@@ -27,6 +27,20 @@ private let ref = AgentRef(hostID: host, agentId: "a")
 
 // MARK: - Queue
 
+@Test func onlyTheReadyServerQueueHeadCanBePromoted() {
+    let a = ServerQueue.Item(id: "a", text: "one", dispatching: false, attachmentCount: 0)
+    let b = ServerQueue.Item(id: "b", text: "two", dispatching: false, attachmentCount: 0)
+    var queue = ServerQueue(status: "ready", held: false, items: [a, b])
+    #expect(queue.promotableItem == a)
+    queue.items[0].dispatching = true
+    #expect(queue.promotableItem == nil)
+    queue.items.removeFirst()
+    queue.held = true
+    #expect(queue.promotableItem == b)
+    queue.status = "syncing"
+    #expect(queue.promotableItem == nil)
+}
+
 @Test func queueSendsOneAtATimeOnlyWhenIdle() throws {
     var queue = FollowUpQueue()
     let blank = queue.enqueue("  ")

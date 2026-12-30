@@ -154,6 +154,10 @@ public struct ServerQueue: Decodable, Equatable, Sendable {
     public var held: Bool
     public var items: [Item]
     public var isCurrent: Bool { status == "ready" }
+    public var promotableItem: Item? {
+        guard isCurrent, let first = items.first, !first.dispatching else { return nil }
+        return first
+    }
 }
 
 /// Attachment objects are retained at the wire boundary when moving a queue row to the composer.

@@ -512,7 +512,7 @@ private struct ServerQueueShelf: View {
                 Label(queue.held ? "主机队列已暂停" : "主机队列 · \(queue.items.count) 条",
                       systemImage: queue.held ? "pause.circle" : "text.line.first.and.arrowtriangle.forward")
                 Spacer()
-                if queue.held, let first = queue.items.first, !first.dispatching {
+                if queue.held, let first = queue.promotableItem {
                     Button("继续") { promote(first) }.disabled(!enabled)
                 }
             }
@@ -537,10 +537,12 @@ private struct ServerQueueShelf: View {
                     if item.dispatching || busy == item.id {
                         ProgressView().controlSize(.small)
                     } else {
-                        Button("立即发送") { promote(item) }
-                            .buttonStyle(.glass)
-                            .font(.footnote)
-                            .disabled(!enabled)
+                        if queue.promotableItem?.id == item.id {
+                            Button("立即发送") { promote(item) }
+                                .buttonStyle(.glass)
+                                .font(.footnote)
+                                .disabled(!enabled)
+                        }
                         Menu {
                             if item.canEdit {
                                 Button("编辑", systemImage: "pencil") {

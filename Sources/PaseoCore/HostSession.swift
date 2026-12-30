@@ -1178,7 +1178,11 @@ public final class HostSession {
     }
 
     func promoteQueue(agentId: String, messageId: String, behavior: SendBehavior) async throws -> MessageAdmission {
-        try await mutatingBridge().promoteQueue(agentId: agentId, messageId: messageId, behavior: behavior)
+        let bridge = try await mutatingBridge()
+        guard serverQueues[agentId]?.promotableItem?.id == messageId else {
+            throw BridgeError.runtime("队列已更新，请从第一条开始发送。")
+        }
+        return try await bridge.promoteQueue(agentId: agentId, messageId: messageId, behavior: behavior)
     }
 
     /// Rewinds to a prompt. A conversation rewind changes the timeline, so an open one is read again.
